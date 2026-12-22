@@ -1,0 +1,809 @@
+import { createHash } from 'node:crypto';
+import { Decimal } from 'decimal.js';
+import { prorateLargestRemainder } from './prorate.js';
+import {
+  DomainValidationError,
+  type AuditEntry,
+  type CartItem,
+  type CurrencyCode,
+  type LineItemAdjustment,
+  type LineItemDiffDelta,
+  type Money,
+  type PromoDiffResult,
+  type PromoEvaluationInput,
+  type PromoEvaluationResult,
+  type PromoRule,
+  type RejectedPromo,
+} from './types.js';
+
+const ZERO = new Decimal(0);
+const HUNDRED = new Decimal(100);
+
+function compareAscii(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function toMoney(value: Decimal, currency: CurrencyCode): Money {
+  const quantized = value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const normalized = quantized.isZero() ? ZERO : quantized;
+  return {
+    amount: normalized.toFixed(2),
+    currency,
+  };
+}
+
+function parseNonNegativeDecimal(raw: string, fieldName: string): Decimal {
+  let parsed: Decimal;
+  try {
+    parsed = new Decimal(raw);
+  } catch {
+    throw new DomainValidationError(`Invalid decimal value for ${fieldName}: "${raw}"`);
+  }
+  if (!parsed.isFinite() || parsed.isNegative()) {
+    throw new DomainValidationError(`${fieldName} must be a non-negative finite number`);
+  }
+  return parsed;
+}
+
+function parsePercentage(raw: string, fieldName: string): Decimal {
+  const value = parseNonNegativeDecimal(raw, fieldName);
+  if (value.gt(HUNDRED)) {
+    throw new DomainValidationError(`${fieldName} must be between 0 and 100`);
+  }
+  return value;
+}
+
+function parseIsoTimestamp(raw: string, fieldName: string): number {
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) {
+    throw new DomainValidationError(`Invalid ISO-8601 timestamp for ${fieldName}: "${raw}"`);
+  }
+  return ms;
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    const keys = Object.keys(record).sort(compareAscii);
+    for (const key of keys) {
+      const prop = record[key];
+      if (prop !== undefined) {
+        sorted[key] = canonicalizeValue(prop);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function computeEvaluationId(
+  market: string,
+  currency: CurrencyCode,
+  asOf: string,
+  shippingCost: Money,
+  normalizedItems: readonly CartItem[],
+  sortedRules: readonly PromoRule[],
+): string {
+  const canonicalPayload = canonicalizeValue({
+    market,
+    currency,
+    asOf,
+    shippingCost,
+    items: normalizedItems,
+    rules: sortedRules,
+  });
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalPayload))
+    .digest('hex');
+}
+
+interface WorkingLineItem {
+  readonly sku: string;
+  readonly quantity: number;
+  readonly unitPrice: Decimal;
+  readonly originalSubtotal: Decimal;
+  remainingSubtotal: Decimal;
+  totalDiscount: Decimal;
+  readonly appliedRuleIds: string[];
+}
+
+function validateAndNormalizeInput(input: PromoEvaluationInput): {
+  asOfMs: number;
+  shippingCost: Decimal;
+  normalizedItems: CartItem[];
+  workingLines: WorkingLineItem[];
+  canonicalRules: PromoRule[];
+} {
+  if (!input.market.trim()) {
+    throw new DomainValidationError('market must be a non-empty string');
+  }
+
+  const asOfMs = parseIsoTimestamp(input.asOf, 'asOf');
+
+  if (input.shippingCost.currency !== input.currency) {
+    throw new DomainValidationError(
+      `shippingCost currency (${input.shippingCost.currency}) must match cart currency (${input.currency})`,
+    );
+  }
+  const shippingCost = parseNonNegativeDecimal(input.shippingCost.amount, 'shippingCost.amount');
+
+  // Sort items by SKU ascending for strict input-order invariance
+  const sortedRawItems = [...input.items].sort((a, b) => compareAscii(a.sku, b.sku));
+  const seenSkus = new Set<string>();
+  const normalizedItems: CartItem[] = [];
+  const workingLines: WorkingLineItem[] = [];
+
+  for (const item of sortedRawItems) {
+    if (!item.sku.trim()) {
+      throw new DomainValidationError('Cart item sku must be non-empty');
+    }
+    if (seenSkus.has(item.sku)) {
+      throw new DomainValidationError(`Duplicate SKU in cart: "${item.sku}"`);
+    }
+    seenSkus.add(item.sku);
+
+    if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+      throw new DomainValidationError(`Cart item "${item.sku}" quantity must be a positive integer`);
+    }
+    if (item.unitPrice.currency !== input.currency) {
+      throw new DomainValidationError(
+        `Cart item "${item.sku}" currency (${item.unitPrice.currency}) must match cart currency (${input.currency})`,
+      );
+    }
+
+    const unitPrice = parseNonNegativeDecimal(item.unitPrice.amount, `items[${item.sku}].unitPrice.amount`);
+    const originalSubtotal = unitPrice
+      .mul(item.quantity)
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+    const normalizedItem: CartItem = {
+      sku: item.sku,
+      quantity: item.quantity,
+      unitPrice: toMoney(unitPrice, input.currency),
+      ...(item.category !== undefined ? { category: item.category } : {}),
+      ...(item.tags !== undefined ? { tags: [...item.tags].sort(compareAscii) } : {}),
+    };
+    normalizedItems.push(normalizedItem);
+
+    workingLines.push({
+      sku: item.sku,
+      quantity: item.quantity,
+      unitPrice,
+      originalSubtotal,
+      remainingSubtotal: originalSubtotal,
+      totalDiscount: ZERO,
+      appliedRuleIds: [],
+    });
+  }
+
+  // Normalize rule ordering by ID for canonical hashing and check duplicate rule IDs
+  const seenRuleIds = new Set<string>();
+  const canonicalRules = [...input.rules].sort((a, b) => compareAscii(a.id, b.id));
+  for (const rule of canonicalRules) {
+    if (!rule.id.trim()) {
+      throw new DomainValidationError('Promo rule id must be non-empty');
+    }
+    if (seenRuleIds.has(rule.id)) {
+      throw new DomainValidationError(`Duplicate promo rule id: "${rule.id}"`);
+    }
+    seenRuleIds.add(rule.id);
+
+    if (rule.startsAt !== undefined) {
+      parseIsoTimestamp(rule.startsAt, `rules[${rule.id}].startsAt`);
+    }
+    if (rule.endsAt !== undefined) {
+      parseIsoTimestamp(rule.endsAt, `rules[${rule.id}].endsAt`);
+    }
+    if (rule.minSubtotal !== undefined) {
+      parseNonNegativeDecimal(rule.minSubtotal.amount, `rules[${rule.id}].minSubtotal.amount`);
+    }
+
+    switch (rule.effect.type) {
+      case 'PERCENT_OFF_ORDER':
+        parsePercentage(rule.effect.percent, `rules[${rule.id}].effect.percent`);
+        if (rule.effect.maxDiscount !== undefined) {
+          parseNonNegativeDecimal(
+            rule.effect.maxDiscount.amount,
+            `rules[${rule.id}].effect.maxDiscount.amount`,
+          );
+        }
+        break;
+      case 'FIXED_OFF_ORDER':
+        parseNonNegativeDecimal(rule.effect.amount.amount, `rules[${rule.id}].effect.amount.amount`);
+        break;
+      case 'PERCENT_OFF_SKU':
+        parsePercentage(rule.effect.percent, `rules[${rule.id}].effect.percent`);
+        if (rule.effect.maxDiscount !== undefined) {
+          parseNonNegativeDecimal(
+            rule.effect.maxDiscount.amount,
+            `rules[${rule.id}].effect.maxDiscount.amount`,
+          );
+        }
+        break;
+      case 'BOGO':
+        if (!Number.isInteger(rule.effect.buyQuantity) || rule.effect.buyQuantity <= 0) {
+          throw new DomainValidationError(`rules[${rule.id}].effect.buyQuantity must be a positive integer`);
+        }
+        if (!Number.isInteger(rule.effect.getQuantity) || rule.effect.getQuantity <= 0) {
+          throw new DomainValidationError(`rules[${rule.id}].effect.getQuantity must be a positive integer`);
+        }
+        if (rule.effect.discountPercent !== undefined) {
+          parsePercentage(rule.effect.discountPercent, `rules[${rule.id}].effect.discountPercent`);
+        }
+        break;
+      case 'FREE_SHIPPING':
+        break;
+    }
+  }
+
+  return {
+    asOfMs,
+    shippingCost,
+    normalizedItems,
+    workingLines,
+    canonicalRules,
+  };
+}
+
+function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): string | null {
+  if (rule.minSubtotal !== undefined && rule.minSubtotal.currency !== cartCurrency) {
+    return `minSubtotal currency ${rule.minSubtotal.currency} does not match cart currency ${cartCurrency}`;
+  }
+  switch (rule.effect.type) {
+    case 'PERCENT_OFF_ORDER':
+    case 'PERCENT_OFF_SKU':
+      if (rule.effect.maxDiscount !== undefined && rule.effect.maxDiscount.currency !== cartCurrency) {
+        return `maxDiscount currency ${rule.effect.maxDiscount.currency} does not match cart currency ${cartCurrency}`;
+      }
+      return null;
+    case 'FIXED_OFF_ORDER':
+      if (rule.effect.amount.currency !== cartCurrency) {
+        return `effect amount currency ${rule.effect.amount.currency} does not match cart currency ${cartCurrency}`;
+      }
+      return null;
+    case 'BOGO':
+    case 'FREE_SHIPPING':
+      return null;
+  }
+}
+
+/**
+ * Deterministic, stateless, zero-I/O promotional stacking evaluation engine.
+ *
+ * 5-stage pipeline:
+ *   1. MARKET_FILTER    — market, schedule (asOf), currency, and minSubtotal eligibility
+ *   2. PRIORITY_SORT    — deterministic priority ascending, then rule.id ascending
+ *   3. MUTUAL_EXCLUSION — exclusivityGroup and non-stackable conflict resolution
+ *   4. PRORATION_APPLY  — Largest Remainder penny-exact proration & effect application
+ *   5. ZERO_FLOOR_CLAMP — clamp line/shipping totals >= 0.00 & emit final audit summary
+ */
+export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
+  const {
+    asOfMs,
+    shippingCost,
+    normalizedItems,
+    workingLines,
+    canonicalRules,
+  } = validateAndNormalizeInput(input);
+
+  const evaluationId = computeEvaluationId(
+    input.market,
+    input.currency,
+    input.asOf,
+    toMoney(shippingCost, input.currency),
+    normalizedItems,
+    canonicalRules,
+  );
+
+  const originalSubtotal = workingLines.reduce(
+    (sum, line) => sum.plus(line.originalSubtotal),
+    ZERO,
+  );
+
+  const rejectedPromos: RejectedPromo[] = [];
+  const auditTrail: AuditEntry[] = [];
+
+  // -------------------------------------------------------------------------
+  // Stage 1: MARKET_FILTER (market, active window, currency, minSubtotal)
+  // -------------------------------------------------------------------------
+  const eligibleAfterFilter: PromoRule[] = [];
+
+  for (const rule of canonicalRules) {
+    if (rule.markets !== undefined && rule.markets.length > 0 && !rule.markets.includes(input.market)) {
+      const detail = `Rule "${rule.id}" is restricted to markets [${rule.markets.join(', ')}], not "${input.market}"`;
+      rejectedPromos.push({ ruleId: rule.id, reason: 'MARKET_MISMATCH', detail });
+      auditTrail.push({ stage: 'MARKET_FILTER', ruleId: rule.id, action: 'REJECT', detail });
+      continue;
+    }
+
+    const startsMs = rule.startsAt !== undefined ? Date.parse(rule.startsAt) : Number.NEGATIVE_INFINITY;
+    const endsMs = rule.endsAt !== undefined ? Date.parse(rule.endsAt) : Number.POSITIVE_INFINITY;
+    if (asOfMs < startsMs || asOfMs > endsMs) {
+      const detail = `Rule "${rule.id}" is not active at ${input.asOf}`;
+      rejectedPromos.push({ ruleId: rule.id, reason: 'NOT_ACTIVE', detail });
+      auditTrail.push({ stage: 'MARKET_FILTER', ruleId: rule.id, action: 'REJECT', detail });
+      continue;
+    }
+
+    const currencyMismatch = getRuleCurrencyMismatch(rule, input.currency);
+    if (currencyMismatch !== null) {
+      rejectedPromos.push({
+        ruleId: rule.id,
+        reason: 'CURRENCY_MISMATCH',
+        detail: currencyMismatch,
+      });
+      auditTrail.push({
+        stage: 'MARKET_FILTER',
+        ruleId: rule.id,
+        action: 'REJECT',
+        detail: currencyMismatch,
+      });
+      continue;
+    }
+
+    if (rule.minSubtotal !== undefined) {
+      const minRequired = new Decimal(rule.minSubtotal.amount);
+      if (originalSubtotal.lt(minRequired)) {
+        const detail = `Cart subtotal ${originalSubtotal.toFixed(2)} is below minSubtotal ${minRequired.toFixed(2)}`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'MIN_SUBTOTAL_NOT_MET', detail });
+        auditTrail.push({ stage: 'MARKET_FILTER', ruleId: rule.id, action: 'REJECT', detail });
+        continue;
+      }
+    }
+
+    eligibleAfterFilter.push(rule);
+    auditTrail.push({
+      stage: 'MARKET_FILTER',
+      ruleId: rule.id,
+      action: 'PASS',
+      detail: `Rule "${rule.id}" passed market, schedule, currency, and subtotal checks`,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Stage 2: PRIORITY_SORT (priority ascending, tie-break by id ascending)
+  // -------------------------------------------------------------------------
+  const sortedEligible = [...eligibleAfterFilter].sort((a, b) => {
+    if (a.priority !== b.priority) {
+      return a.priority - b.priority;
+    }
+    return compareAscii(a.id, b.id);
+  });
+
+  auditTrail.push({
+    stage: 'PRIORITY_SORT',
+    action: 'ORDER',
+    detail:
+      sortedEligible.length > 0
+        ? `Evaluation order: ${sortedEligible.map((r) => `${r.id}(p=${r.priority})`).join(' -> ')}`
+        : 'No eligible rules to sort',
+  });
+
+  // -------------------------------------------------------------------------
+  // Stage 3: MUTUAL_EXCLUSION (exclusivityGroup & stackable enforcement)
+  // -------------------------------------------------------------------------
+  const selectedRules: PromoRule[] = [];
+  const claimedGroups = new Map<string, string>();
+  let lockedByNonStackableId: string | null = null;
+
+  for (const rule of sortedEligible) {
+    if (lockedByNonStackableId !== null) {
+      const detail = `Rule "${rule.id}" conflicts with higher-priority non-stackable rule "${lockedByNonStackableId}"`;
+      rejectedPromos.push({
+        ruleId: rule.id,
+        reason: 'EXCLUSIVITY_CONFLICT',
+        detail,
+        conflictingRuleId: lockedByNonStackableId,
+      });
+      auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
+      continue;
+    }
+
+    if (!rule.stackable && selectedRules.length > 0) {
+      const firstSelected = selectedRules[0]!;
+      const detail = `Non-stackable rule "${rule.id}" cannot stack with higher-priority rule "${firstSelected.id}"`;
+      rejectedPromos.push({
+        ruleId: rule.id,
+        reason: 'EXCLUSIVITY_CONFLICT',
+        detail,
+        conflictingRuleId: firstSelected.id,
+      });
+      auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
+      continue;
+    }
+
+    if (rule.exclusivityGroup !== undefined) {
+      const existingWinner = claimedGroups.get(rule.exclusivityGroup);
+      if (existingWinner !== undefined) {
+        const detail = `Rule "${rule.id}" conflicts with rule "${existingWinner}" in exclusivity group "${rule.exclusivityGroup}"`;
+        rejectedPromos.push({
+          ruleId: rule.id,
+          reason: 'EXCLUSIVITY_CONFLICT',
+          detail,
+          conflictingRuleId: existingWinner,
+        });
+        auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
+        continue;
+      }
+      claimedGroups.set(rule.exclusivityGroup, rule.id);
+    }
+
+    selectedRules.push(rule);
+    if (!rule.stackable) {
+      lockedByNonStackableId = rule.id;
+    }
+    auditTrail.push({
+      stage: 'MUTUAL_EXCLUSION',
+      ruleId: rule.id,
+      action: 'ACCEPT',
+      detail: `Rule "${rule.id}" admitted for application`,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Stage 4: PRORATION_APPLY
+  // -------------------------------------------------------------------------
+  const appliedRuleIds: string[] = [];
+  let shippingDiscount = ZERO;
+  let remainingShipping = shippingCost;
+
+  const lineBySku = new Map<string, WorkingLineItem>();
+  for (const line of workingLines) {
+    lineBySku.set(line.sku, line);
+  }
+
+  const applySkuAllocations = (
+    rule: PromoRule,
+    allocations: Map<string, Decimal>,
+  ): { appliedTotal: Decimal; allocationRecord: Record<string, Money> } => {
+    let appliedTotal = ZERO;
+    const allocationRecord: Record<string, Money> = {};
+
+    for (const line of workingLines) {
+      const rawAlloc = allocations.get(line.sku);
+      if (rawAlloc === undefined || rawAlloc.lte(ZERO)) {
+        continue;
+      }
+      const clampedAlloc = Decimal.min(rawAlloc, line.remainingSubtotal);
+      if (clampedAlloc.gt(ZERO)) {
+        line.remainingSubtotal = line.remainingSubtotal.minus(clampedAlloc);
+        line.totalDiscount = line.totalDiscount.plus(clampedAlloc);
+        line.appliedRuleIds.push(rule.id);
+        appliedTotal = appliedTotal.plus(clampedAlloc);
+        allocationRecord[line.sku] = toMoney(clampedAlloc, input.currency);
+      }
+    }
+
+    return { appliedTotal, allocationRecord };
+  };
+
+  for (const rule of selectedRules) {
+    const effect = rule.effect;
+
+    if (effect.type === 'PERCENT_OFF_ORDER') {
+      const eligibleLines = workingLines.filter((line) => line.remainingSubtotal.gt(ZERO));
+      if (eligibleLines.length === 0) {
+        const detail = `No remaining positive subtotal for rule "${rule.id}"`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const remainingCartSubtotal = eligibleLines.reduce(
+        (sum, line) => sum.plus(line.remainingSubtotal),
+        ZERO,
+      );
+      let rawDiscount = remainingCartSubtotal
+        .mul(new Decimal(effect.percent))
+        .div(HUNDRED)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+      if (effect.maxDiscount !== undefined) {
+        rawDiscount = Decimal.min(rawDiscount, new Decimal(effect.maxDiscount.amount));
+      }
+      const boundedDiscount = Decimal.min(rawDiscount, remainingCartSubtotal);
+
+      if (boundedDiscount.lte(ZERO)) {
+        const detail = `Rule "${rule.id}" produced 0.00 discount`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'ZERO_DISCOUNT', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const allocations = prorateLargestRemainder(
+        boundedDiscount,
+        eligibleLines.map((line) => ({ sku: line.sku, weight: line.remainingSubtotal })),
+      );
+      const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
+
+      appliedRuleIds.push(rule.id);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Applied ${effect.percent}% off order (${appliedTotal.toFixed(2)} ${input.currency})`,
+        discountAmount: toMoney(appliedTotal, input.currency),
+        skuAllocations: allocationRecord,
+      });
+    } else if (effect.type === 'FIXED_OFF_ORDER') {
+      const eligibleLines = workingLines.filter((line) => line.remainingSubtotal.gt(ZERO));
+      if (eligibleLines.length === 0) {
+        const detail = `No remaining positive subtotal for rule "${rule.id}"`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const remainingCartSubtotal = eligibleLines.reduce(
+        (sum, line) => sum.plus(line.remainingSubtotal),
+        ZERO,
+      );
+      const requestedDiscount = new Decimal(effect.amount.amount).toDecimalPlaces(
+        2,
+        Decimal.ROUND_HALF_UP,
+      );
+      const boundedDiscount = Decimal.min(requestedDiscount, remainingCartSubtotal);
+
+      if (boundedDiscount.lte(ZERO)) {
+        const detail = `Rule "${rule.id}" produced 0.00 discount`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'ZERO_DISCOUNT', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const allocations = prorateLargestRemainder(
+        boundedDiscount,
+        eligibleLines.map((line) => ({ sku: line.sku, weight: line.remainingSubtotal })),
+      );
+      const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
+
+      appliedRuleIds.push(rule.id);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Applied fixed ${appliedTotal.toFixed(2)} ${input.currency} off order`,
+        discountAmount: toMoney(appliedTotal, input.currency),
+        skuAllocations: allocationRecord,
+      });
+    } else if (effect.type === 'PERCENT_OFF_SKU') {
+      const targetSkuSet = new Set(effect.targetSkus);
+      const eligibleLines = workingLines.filter(
+        (line) => targetSkuSet.has(line.sku) && line.remainingSubtotal.gt(ZERO),
+      );
+      if (eligibleLines.length === 0) {
+        const detail = `No eligible target SKUs remaining for rule "${rule.id}"`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const targetRemainingSubtotal = eligibleLines.reduce(
+        (sum, line) => sum.plus(line.remainingSubtotal),
+        ZERO,
+      );
+      let rawDiscount = targetRemainingSubtotal
+        .mul(new Decimal(effect.percent))
+        .div(HUNDRED)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+      if (effect.maxDiscount !== undefined) {
+        rawDiscount = Decimal.min(rawDiscount, new Decimal(effect.maxDiscount.amount));
+      }
+      const boundedDiscount = Decimal.min(rawDiscount, targetRemainingSubtotal);
+
+      if (boundedDiscount.lte(ZERO)) {
+        const detail = `Rule "${rule.id}" produced 0.00 discount`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'ZERO_DISCOUNT', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const allocations = prorateLargestRemainder(
+        boundedDiscount,
+        eligibleLines.map((line) => ({ sku: line.sku, weight: line.remainingSubtotal })),
+      );
+      const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
+
+      appliedRuleIds.push(rule.id);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Applied ${effect.percent}% off targeted SKUs (${appliedTotal.toFixed(2)} ${input.currency})`,
+        discountAmount: toMoney(appliedTotal, input.currency),
+        skuAllocations: allocationRecord,
+      });
+    } else if (effect.type === 'BOGO') {
+      const buyLine = lineBySku.get(effect.buySku);
+      const getLine = lineBySku.get(effect.getSku);
+      if (buyLine === undefined || getLine === undefined || getLine.remainingSubtotal.lte(ZERO)) {
+        const detail = `BOGO rule "${rule.id}" missing required buy/get SKU or remaining balance`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      let eligibleGetUnits = 0;
+      if (effect.buySku === effect.getSku) {
+        const bundleSize = effect.buyQuantity + effect.getQuantity;
+        eligibleGetUnits = Math.floor(buyLine.quantity / bundleSize) * effect.getQuantity;
+      } else {
+        const bundles = Math.floor(buyLine.quantity / effect.buyQuantity);
+        eligibleGetUnits = Math.min(getLine.quantity, bundles * effect.getQuantity);
+      }
+
+      if (eligibleGetUnits <= 0) {
+        const detail = `BOGO rule "${rule.id}" quantity threshold not met`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const discountPercent = new Decimal(effect.discountPercent ?? '100');
+      const rawDiscount = getLine.unitPrice
+        .mul(eligibleGetUnits)
+        .mul(discountPercent)
+        .div(HUNDRED)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const boundedDiscount = Decimal.min(rawDiscount, getLine.remainingSubtotal);
+
+      if (boundedDiscount.lte(ZERO)) {
+        const detail = `Rule "${rule.id}" produced 0.00 discount`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'ZERO_DISCOUNT', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const allocations = new Map<string, Decimal>([[getLine.sku, boundedDiscount]]);
+      const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
+
+      appliedRuleIds.push(rule.id);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Applied BOGO (${eligibleGetUnits}x ${getLine.sku} at ${discountPercent.toFixed(0)}% off)`,
+        discountAmount: toMoney(appliedTotal, input.currency),
+        skuAllocations: allocationRecord,
+      });
+    } else if (effect.type === 'FREE_SHIPPING') {
+      if (remainingShipping.lte(ZERO)) {
+        const detail = `Shipping is already 0.00 for rule "${rule.id}"`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'ZERO_DISCOUNT', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const discount = remainingShipping;
+      shippingDiscount = shippingDiscount.plus(discount);
+      remainingShipping = ZERO;
+      appliedRuleIds.push(rule.id);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Applied free shipping (${discount.toFixed(2)} ${input.currency})`,
+        discountAmount: toMoney(discount, input.currency),
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Stage 5: ZERO_FLOOR_CLAMP & final totals
+  // -------------------------------------------------------------------------
+  const lineItems: LineItemAdjustment[] = workingLines.map((line) => {
+    const clampedFinal = Decimal.max(ZERO, line.remainingSubtotal);
+    const effectiveDiscount = line.originalSubtotal.minus(clampedFinal);
+    return {
+      sku: line.sku,
+      quantity: line.quantity,
+      originalSubtotal: toMoney(line.originalSubtotal, input.currency),
+      totalDiscount: toMoney(effectiveDiscount, input.currency),
+      finalSubtotal: toMoney(clampedFinal, input.currency),
+      appliedRuleIds: [...line.appliedRuleIds],
+    };
+  });
+
+  const finalSubtotal = workingLines.reduce(
+    (sum, line) => sum.plus(Decimal.max(ZERO, line.remainingSubtotal)),
+    ZERO,
+  );
+  const totalItemDiscount = originalSubtotal.minus(finalSubtotal);
+  const finalShipping = Decimal.max(ZERO, remainingShipping);
+  const effectiveShippingDiscount = shippingCost.minus(finalShipping);
+  const totalDiscount = totalItemDiscount.plus(effectiveShippingDiscount);
+  const grandTotal = Decimal.max(ZERO, finalSubtotal.plus(finalShipping));
+
+  auditTrail.push({
+    stage: 'ZERO_FLOOR_CLAMP',
+    action: 'FINALIZE',
+    detail: `Finalized grandTotal=${grandTotal.toFixed(2)} ${input.currency} (itemDiscount=${totalItemDiscount.toFixed(2)}, shippingDiscount=${effectiveShippingDiscount.toFixed(2)})`,
+    discountAmount: toMoney(totalDiscount, input.currency),
+  });
+
+  return {
+    evaluationId,
+    market: input.market,
+    currency: input.currency,
+    asOf: input.asOf,
+    originalSubtotal: toMoney(originalSubtotal, input.currency),
+    totalItemDiscount: toMoney(totalItemDiscount, input.currency),
+    shippingCost: toMoney(shippingCost, input.currency),
+    shippingDiscount: toMoney(effectiveShippingDiscount, input.currency),
+    totalDiscount: toMoney(totalDiscount, input.currency),
+    finalSubtotal: toMoney(finalSubtotal, input.currency),
+    finalShipping: toMoney(finalShipping, input.currency),
+    grandTotal: toMoney(grandTotal, input.currency),
+    lineItems,
+    appliedRuleIds,
+    rejectedPromos,
+    auditTrail,
+  };
+}
+
+/**
+ * Shadow-validation diff comparing a legacy rule set against a candidate rule set
+ * on the exact same cart/market/timestamp snapshot.
+ */
+export function diff(
+  baseInput: Omit<PromoEvaluationInput, 'rules'>,
+  legacyRules: readonly PromoRule[],
+  candidateRules: readonly PromoRule[],
+): PromoDiffResult {
+  const legacyResult = calculate({ ...baseInput, rules: legacyRules });
+  const candidateResult = calculate({ ...baseInput, rules: candidateRules });
+
+  const grandTotalDelta = new Decimal(candidateResult.grandTotal.amount).minus(
+    new Decimal(legacyResult.grandTotal.amount),
+  );
+  const totalDiscountDelta = new Decimal(candidateResult.totalDiscount.amount).minus(
+    new Decimal(legacyResult.totalDiscount.amount),
+  );
+
+  const legacyAppliedSet = new Set(legacyResult.appliedRuleIds);
+  const candidateAppliedSet = new Set(candidateResult.appliedRuleIds);
+
+  const addedRuleIds = candidateResult.appliedRuleIds.filter((id) => !legacyAppliedSet.has(id));
+  const removedRuleIds = legacyResult.appliedRuleIds.filter((id) => !candidateAppliedSet.has(id));
+
+  const candidateLineMap = new Map(candidateResult.lineItems.map((l) => [l.sku, l]));
+  const lineItemDeltas: LineItemDiffDelta[] = legacyResult.lineItems.map((legacyLine) => {
+    const candidateLine = candidateLineMap.get(legacyLine.sku)!;
+    const delta = new Decimal(candidateLine.finalSubtotal.amount).minus(
+      new Decimal(legacyLine.finalSubtotal.amount),
+    );
+    return {
+      sku: legacyLine.sku,
+      legacyFinalSubtotal: legacyLine.finalSubtotal,
+      candidateFinalSubtotal: candidateLine.finalSubtotal,
+      delta: toMoney(delta, baseInput.currency),
+    };
+  });
+
+  const isMatch =
+    grandTotalDelta.isZero() &&
+    totalDiscountDelta.isZero() &&
+    addedRuleIds.length === 0 &&
+    removedRuleIds.length === 0 &&
+    lineItemDeltas.every((entry) => new Decimal(entry.delta.amount).isZero());
+
+  return {
+    legacyEvaluationId: legacyResult.evaluationId,
+    candidateEvaluationId: candidateResult.evaluationId,
+    isMatch,
+    grandTotalDelta: toMoney(grandTotalDelta, baseInput.currency),
+    totalDiscountDelta: toMoney(totalDiscountDelta, baseInput.currency),
+    addedRuleIds,
+    removedRuleIds,
+    lineItemDeltas,
+    legacyResult,
+    candidateResult,
+  };
+}

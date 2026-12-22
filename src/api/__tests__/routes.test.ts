@@ -1,0 +1,235 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { buildServer } from '../server.js';
+import { PROBLEM_CONTENT_TYPE } from '../problem.js';
+
+describe('Fastify REST API routes', () => {
+  let app: FastifyInstance;
+
+  beforeAll(async () => {
+    app = await buildServer({ logger: false });
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it('GET /health returns 200 ok status', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/health',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      status: 'ok',
+      service: 'promo-stack-engine',
+      version: '1.0.0',
+    });
+  });
+
+  it('serves Swagger UI at /docs and OpenAPI 3.1 JSON at /docs/json', async () => {
+    const uiRes = await app.inject({
+      method: 'GET',
+      url: '/docs/static/index.html',
+    });
+    expect([200, 302]).toContain(uiRes.statusCode);
+
+    const specRes = await app.inject({
+      method: 'GET',
+      url: '/docs/json',
+    });
+    expect(specRes.statusCode).toBe(200);
+    const spec = specRes.json() as {
+      openapi: string;
+      info: { title: string };
+      paths: Record<string, unknown>;
+    };
+    expect(spec.openapi).toBe('3.1.0');
+    expect(spec.info.title).toBe('Promo Stack Engine API');
+    expect(spec.paths).toHaveProperty('/health');
+    expect(spec.paths).toHaveProperty('/v1/promotions/evaluate');
+    expect(spec.paths).toHaveProperty('/v1/promotions/diff');
+  });
+
+  it('POST /v1/promotions/evaluate returns deterministic PromoEvaluationResult', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/promotions/evaluate',
+      payload: {
+        market: 'US',
+        currency: 'USD',
+        asOf: '2026-06-15T12:00:00.000Z',
+        shippingCost: { amount: '12.00', currency: 'USD' },
+        items: [
+          { sku: 'ITEM-1', quantity: 2, unitPrice: { amount: '25.00', currency: 'USD' } },
+        ],
+        rules: [
+          {
+            id: 'SAVE15',
+            name: '15% off order',
+            priority: 10,
+            stackable: true,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '15' },
+          },
+          {
+            id: 'FREESHIP',
+            name: 'Free shipping',
+            priority: 20,
+            stackable: true,
+            effect: { type: 'FREE_SHIPPING' },
+          },
+        ],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      evaluationId: string;
+      originalSubtotal: { amount: string };
+      totalItemDiscount: { amount: string };
+      shippingDiscount: { amount: string };
+      grandTotal: { amount: string };
+      appliedRuleIds: string[];
+    };
+    expect(body.evaluationId).toMatch(/^[a-f0-9]{64}$/);
+    expect(body.originalSubtotal.amount).toBe('50.00');
+    expect(body.totalItemDiscount.amount).toBe('7.50');
+    expect(body.shippingDiscount.amount).toBe('12.00');
+    expect(body.grandTotal.amount).toBe('42.50');
+    expect(body.appliedRuleIds).toEqual(['SAVE15', 'FREESHIP']);
+  });
+
+  it('POST /v1/promotions/diff returns shadow-validation diff result', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/promotions/diff',
+      payload: {
+        market: 'US',
+        currency: 'USD',
+        asOf: '2026-06-15T12:00:00.000Z',
+        shippingCost: { amount: '5.00', currency: 'USD' },
+        items: [
+          { sku: 'ITEM-1', quantity: 1, unitPrice: { amount: '100.00', currency: 'USD' } },
+        ],
+        legacyRules: [
+          {
+            id: 'OLD-10',
+            name: '$10 off',
+            priority: 1,
+            stackable: true,
+            effect: { type: 'FIXED_OFF_ORDER', amount: { amount: '10.00', currency: 'USD' } },
+          },
+        ],
+        candidateRules: [
+          {
+            id: 'NEW-15',
+            name: '$15 off',
+            priority: 1,
+            stackable: true,
+            effect: { type: 'FIXED_OFF_ORDER', amount: { amount: '15.00', currency: 'USD' } },
+          },
+        ],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      isMatch: boolean;
+      grandTotalDelta: { amount: string };
+      totalDiscountDelta: { amount: string };
+      addedRuleIds: string[];
+      removedRuleIds: string[];
+    };
+    expect(body.isMatch).toBe(false);
+    expect(body.grandTotalDelta.amount).toBe('-5.00');
+    expect(body.totalDiscountDelta.amount).toBe('5.00');
+    expect(body.addedRuleIds).toEqual(['NEW-15']);
+    expect(body.removedRuleIds).toEqual(['OLD-10']);
+  });
+
+  it('returns RFC 7807 application/problem+json 400 on schema validation error', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/promotions/evaluate',
+      payload: {
+        market: '',
+        currency: 'INVALID',
+        asOf: 'not-a-timestamp',
+        shippingCost: { amount: '-5.00', currency: 'USD' },
+        items: [],
+        rules: [],
+      },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.headers['content-type']).toContain(PROBLEM_CONTENT_TYPE);
+    const body = res.json() as {
+      type: string;
+      title: string;
+      status: number;
+      detail: string;
+      instance: string;
+      errors?: Array<{ field: string; message: string }>;
+    };
+    expect(body.status).toBe(400);
+    expect(body.title).toBe('Validation Error');
+    expect(body.instance).toBe('/v1/promotions/evaluate');
+    expect(Array.isArray(body.errors)).toBe(true);
+    expect((body.errors ?? []).length).toBeGreaterThan(0);
+  });
+
+  it('returns RFC 7807 application/problem+json 400 on malformed JSON', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/promotions/evaluate',
+      headers: { 'content-type': 'application/json' },
+      payload: '{"market": "US", broken json',
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.headers['content-type']).toContain(PROBLEM_CONTENT_TYPE);
+    const body = res.json() as { status: number; title: string };
+    expect(body.status).toBe(400);
+    expect(body.title).toBe('Malformed JSON');
+  });
+
+  it('returns RFC 7807 application/problem+json 422 on domain validation error', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/promotions/evaluate',
+      payload: {
+        market: 'US',
+        currency: 'USD',
+        asOf: '2026-06-15T12:00:00.000Z',
+        shippingCost: { amount: '5.00', currency: 'USD' },
+        items: [
+          { sku: 'DUP-1', quantity: 1, unitPrice: { amount: '10.00', currency: 'EUR' } },
+        ],
+        rules: [],
+      },
+    });
+
+    expect(res.statusCode).toBe(422);
+    expect(res.headers['content-type']).toContain(PROBLEM_CONTENT_TYPE);
+    const body = res.json() as { status: number; title: string; detail: string };
+    expect(body.status).toBe(422);
+    expect(body.title).toBe('Unprocessable Entity');
+    expect(body.detail).toContain('currency');
+  });
+
+  it('returns RFC 7807 application/problem+json 404 on unknown route', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/does-not-exist',
+    });
+
+    expect(res.statusCode).toBe(404);
+    expect(res.headers['content-type']).toContain(PROBLEM_CONTENT_TYPE);
+    const body = res.json() as { status: number; title: string; instance: string };
+    expect(body.status).toBe(404);
+    expect(body.title).toBe('Not Found');
+    expect(body.instance).toBe('/v1/does-not-exist');
+  });
+});

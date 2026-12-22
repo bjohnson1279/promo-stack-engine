@@ -1,0 +1,361 @@
+import { describe, expect, it } from 'vitest';
+import { Decimal } from 'decimal.js';
+import { calculate, diff } from '../engine.js';
+import { prorateLargestRemainder } from '../prorate.js';
+import {
+  DomainValidationError,
+  type CartItem,
+  type PromoEvaluationInput,
+  type PromoRule,
+} from '../types.js';
+
+const AS_OF = '2026-06-15T12:00:00.000Z';
+
+function makeBaseInput(
+  overrides: Partial<PromoEvaluationInput> = {},
+): PromoEvaluationInput {
+  return {
+    market: 'US',
+    currency: 'USD',
+    asOf: AS_OF,
+    shippingCost: { amount: '10.00', currency: 'USD' },
+    items: [
+      { sku: 'SKU-A', quantity: 1, unitPrice: { amount: '10.00', currency: 'USD' } },
+      { sku: 'SKU-B', quantity: 1, unitPrice: { amount: '10.00', currency: 'USD' } },
+      { sku: 'SKU-C', quantity: 1, unitPrice: { amount: '10.00', currency: 'USD' } },
+    ],
+    rules: [],
+    ...overrides,
+  };
+}
+
+describe('prorateLargestRemainder', () => {
+  it('allocates exact pennies with deterministic SKU tie-breaking', () => {
+    const result = prorateLargestRemainder(new Decimal('10.00'), [
+      { sku: 'SKU-C', weight: new Decimal('10.00') },
+      { sku: 'SKU-A', weight: new Decimal('10.00') },
+      { sku: 'SKU-B', weight: new Decimal('10.00') },
+    ]);
+
+    expect(result.get('SKU-A')?.toFixed(2)).toBe('3.34');
+    expect(result.get('SKU-B')?.toFixed(2)).toBe('3.33');
+    expect(result.get('SKU-C')?.toFixed(2)).toBe('3.33');
+
+    const total = [...result.values()].reduce((acc, v) => acc.plus(v), new Decimal(0));
+    expect(total.toFixed(2)).toBe('10.00');
+  });
+
+  it('guarantees exact penny sum on unequal weights', () => {
+    const result = prorateLargestRemainder(new Decimal('7.00'), [
+      { sku: 'SKU-1', weight: new Decimal('19.99') },
+      { sku: 'SKU-2', weight: new Decimal('34.50') },
+      { sku: 'SKU-3', weight: new Decimal('12.25') },
+    ]);
+
+    const total = [...result.values()].reduce((acc, v) => acc.plus(v), new Decimal(0));
+    expect(total.toFixed(2)).toBe('7.00');
+  });
+});
+
+describe('calculate()', () => {
+  it('prorates fixed order discounts to the exact penny with SKU tie-breaking', () => {
+    const rule: PromoRule = {
+      id: 'FIXED-10',
+      name: '$10 off order',
+      priority: 10,
+      stackable: true,
+      effect: {
+        type: 'FIXED_OFF_ORDER',
+        amount: { amount: '10.00', currency: 'USD' },
+      },
+    };
+
+    const result = calculate(makeBaseInput({ rules: [rule] }));
+
+    expect(result.originalSubtotal.amount).toBe('30.00');
+    expect(result.totalItemDiscount.amount).toBe('10.00');
+    expect(result.finalSubtotal.amount).toBe('20.00');
+    expect(result.grandTotal.amount).toBe('30.00'); // 20.00 + 10.00 shipping
+
+    const bySku = new Map(result.lineItems.map((l) => [l.sku, l]));
+    expect(bySku.get('SKU-A')?.totalDiscount.amount).toBe('3.34');
+    expect(bySku.get('SKU-B')?.totalDiscount.amount).toBe('3.33');
+    expect(bySku.get('SKU-C')?.totalDiscount.amount).toBe('3.33');
+    expect(bySku.get('SKU-A')?.finalSubtotal.amount).toBe('6.66');
+    expect(bySku.get('SKU-B')?.finalSubtotal.amount).toBe('6.67');
+    expect(bySku.get('SKU-C')?.finalSubtotal.amount).toBe('6.67');
+  });
+
+  it('is strictly invariant to input item and rule ordering', () => {
+    const itemsA: CartItem[] = [
+      { sku: 'SKU-A', quantity: 2, unitPrice: { amount: '15.00', currency: 'USD' } },
+      { sku: 'SKU-B', quantity: 1, unitPrice: { amount: '25.00', currency: 'USD' } },
+      { sku: 'SKU-C', quantity: 3, unitPrice: { amount: '5.00', currency: 'USD' } },
+    ];
+    const itemsB: CartItem[] = [itemsA[2]!, itemsA[0]!, itemsA[1]!];
+
+    const rulesA: PromoRule[] = [
+      {
+        id: 'RULE-PCT-10',
+        name: '10% off order',
+        priority: 10,
+        stackable: true,
+        effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+      },
+      {
+        id: 'RULE-SKU-20',
+        name: '20% off SKU-B',
+        priority: 5,
+        stackable: true,
+        effect: { type: 'PERCENT_OFF_SKU', targetSkus: ['SKU-B'], percent: '20' },
+      },
+      {
+        id: 'RULE-FREE-SHIP',
+        name: 'Free Shipping',
+        priority: 20,
+        stackable: true,
+        effect: { type: 'FREE_SHIPPING' },
+      },
+    ];
+    const rulesB: PromoRule[] = [rulesA[2]!, rulesA[0]!, rulesA[1]!];
+
+    const resA = calculate(makeBaseInput({ items: itemsA, rules: rulesA }));
+    const resB = calculate(makeBaseInput({ items: itemsB, rules: rulesB }));
+
+    expect(resA.evaluationId).toBe(resB.evaluationId);
+    expect(resA).toEqual(resB);
+  });
+
+  it('clamps line item totals and grand total at zero floor when discounts exceed cart value', () => {
+    const result = calculate(
+      makeBaseInput({
+        shippingCost: { amount: '0.00', currency: 'USD' },
+        rules: [
+          {
+            id: 'MEGA-FIXED',
+            name: '$500 off order',
+            priority: 1,
+            stackable: true,
+            effect: {
+              type: 'FIXED_OFF_ORDER',
+              amount: { amount: '500.00', currency: 'USD' },
+            },
+          },
+          {
+            id: 'EXTRA-PCT',
+            name: '50% off after mega fixed',
+            priority: 2,
+            stackable: true,
+            effect: {
+              type: 'PERCENT_OFF_ORDER',
+              percent: '50',
+            },
+          },
+        ],
+      }),
+    );
+
+    expect(result.originalSubtotal.amount).toBe('30.00');
+    expect(result.totalItemDiscount.amount).toBe('30.00');
+    expect(result.finalSubtotal.amount).toBe('0.00');
+    expect(result.grandTotal.amount).toBe('0.00');
+    expect(result.lineItems.every((l) => l.finalSubtotal.amount === '0.00')).toBe(true);
+    expect(result.appliedRuleIds).toEqual(['MEGA-FIXED']);
+    expect(result.rejectedPromos).toContainEqual(
+      expect.objectContaining({ ruleId: 'EXTRA-PCT', reason: 'NO_ELIGIBLE_ITEMS' }),
+    );
+  });
+
+  it('enforces mutual exclusion for exclusivityGroup and non-stackable rules', () => {
+    const result = calculate(
+      makeBaseInput({
+        rules: [
+          {
+            id: 'ORDER-A',
+            name: '10% off group',
+            priority: 10,
+            exclusivityGroup: 'ORDER_PROMO',
+            stackable: true,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+          },
+          {
+            id: 'ORDER-B',
+            name: '25% off same group lower priority',
+            priority: 20,
+            exclusivityGroup: 'ORDER_PROMO',
+            stackable: true,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '25' },
+          },
+          {
+            id: 'NON-STACK-LATE',
+            name: 'Non-stackable lower priority',
+            priority: 30,
+            stackable: false,
+            effect: { type: 'FREE_SHIPPING' },
+          },
+        ],
+      }),
+    );
+
+    expect(result.appliedRuleIds).toEqual(['ORDER-A']);
+    expect(result.rejectedPromos).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          ruleId: 'ORDER-B',
+          reason: 'EXCLUSIVITY_CONFLICT',
+          conflictingRuleId: 'ORDER-A',
+        }),
+        expect.objectContaining({
+          ruleId: 'NON-STACK-LATE',
+          reason: 'EXCLUSIVITY_CONFLICT',
+          conflictingRuleId: 'ORDER-A',
+        }),
+      ]),
+    );
+  });
+
+  it('supports BOGO, market filtering, schedule windows, and throws DomainValidationError on currency mismatch', () => {
+    const result = calculate(
+      makeBaseInput({
+        items: [
+          { sku: 'SHIRT', quantity: 3, unitPrice: { amount: '20.00', currency: 'USD' } },
+        ],
+        rules: [
+          {
+            id: 'BOGO-SHIRT',
+            name: 'Buy 2 Get 1 Free',
+            priority: 1,
+            markets: ['US', 'CA'],
+            startsAt: '2026-06-01T00:00:00.000Z',
+            endsAt: '2026-06-30T23:59:59.000Z',
+            stackable: true,
+            effect: {
+              type: 'BOGO',
+              buySku: 'SHIRT',
+              buyQuantity: 2,
+              getSku: 'SHIRT',
+              getQuantity: 1,
+            },
+          },
+          {
+            id: 'EU-ONLY',
+            name: 'EU market only',
+            priority: 2,
+            markets: ['EU'],
+            stackable: true,
+            effect: { type: 'FREE_SHIPPING' },
+          },
+          {
+            id: 'EXPIRED-PROMO',
+            name: 'Expired promo',
+            priority: 3,
+            endsAt: '2026-06-01T00:00:00.000Z',
+            stackable: true,
+            effect: { type: 'FREE_SHIPPING' },
+          },
+        ],
+      }),
+    );
+
+    expect(result.appliedRuleIds).toEqual(['BOGO-SHIRT']);
+    expect(result.totalItemDiscount.amount).toBe('20.00');
+    expect(result.finalSubtotal.amount).toBe('40.00');
+    expect(result.rejectedPromos).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ruleId: 'EU-ONLY', reason: 'MARKET_MISMATCH' }),
+        expect.objectContaining({ ruleId: 'EXPIRED-PROMO', reason: 'NOT_ACTIVE' }),
+      ]),
+    );
+
+    expect(() =>
+      calculate(
+        makeBaseInput({
+          items: [
+            { sku: 'BAD-CURR', quantity: 1, unitPrice: { amount: '10.00', currency: 'EUR' } },
+          ],
+        }),
+      ),
+    ).toThrow(DomainValidationError);
+  });
+});
+
+describe('diff()', () => {
+  it('reports exact match when legacy and candidate rules produce identical outcomes', () => {
+    const base = {
+      market: 'US',
+      currency: 'USD' as const,
+      asOf: AS_OF,
+      shippingCost: { amount: '5.00', currency: 'USD' as const },
+      items: [
+        { sku: 'SKU-A', quantity: 2, unitPrice: { amount: '25.00', currency: 'USD' as const } },
+      ],
+    };
+
+    const rules: PromoRule[] = [
+      {
+        id: 'SAVE10',
+        name: '10% off',
+        priority: 1,
+        stackable: true,
+        effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+      },
+    ];
+
+    const comparison = diff(base, rules, rules);
+
+    expect(comparison.isMatch).toBe(true);
+    expect(comparison.legacyEvaluationId).toBe(comparison.candidateEvaluationId);
+    expect(comparison.grandTotalDelta.amount).toBe('0.00');
+    expect(comparison.totalDiscountDelta.amount).toBe('0.00');
+    expect(comparison.addedRuleIds).toEqual([]);
+    expect(comparison.removedRuleIds).toEqual([]);
+  });
+
+  it('captures signed deltas and added/removed rules during shadow validation', () => {
+    const base = {
+      market: 'US',
+      currency: 'USD' as const,
+      asOf: AS_OF,
+      shippingCost: { amount: '10.00', currency: 'USD' as const },
+      items: [
+        { sku: 'SKU-A', quantity: 1, unitPrice: { amount: '100.00', currency: 'USD' as const } },
+      ],
+    };
+
+    const legacyRules: PromoRule[] = [
+      {
+        id: 'LEGACY-10',
+        name: '10% off',
+        priority: 1,
+        stackable: true,
+        effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+      },
+    ];
+
+    const candidateRules: PromoRule[] = [
+      {
+        id: 'CANDIDATE-20',
+        name: '20% off',
+        priority: 1,
+        stackable: true,
+        effect: { type: 'PERCENT_OFF_ORDER', percent: '20' },
+      },
+    ];
+
+    const comparison = diff(base, legacyRules, candidateRules);
+
+    expect(comparison.isMatch).toBe(false);
+    expect(comparison.grandTotalDelta.amount).toBe('-10.00');
+    expect(comparison.totalDiscountDelta.amount).toBe('10.00');
+    expect(comparison.addedRuleIds).toEqual(['CANDIDATE-20']);
+    expect(comparison.removedRuleIds).toEqual(['LEGACY-10']);
+    expect(comparison.lineItemDeltas).toEqual([
+      {
+        sku: 'SKU-A',
+        legacyFinalSubtotal: { amount: '90.00', currency: 'USD' },
+        candidateFinalSubtotal: { amount: '80.00', currency: 'USD' },
+        delta: { amount: '-10.00', currency: 'USD' },
+      },
+    ]);
+  });
+});

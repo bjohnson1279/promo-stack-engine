@@ -1,0 +1,157 @@
+export type CurrencyCode = 'USD' | 'EUR' | 'GBP' | 'CAD' | 'AUD';
+
+export interface Money {
+  readonly amount: string;
+  readonly currency: CurrencyCode;
+}
+
+export interface CartItem {
+  readonly sku: string;
+  readonly quantity: number;
+  readonly unitPrice: Money;
+  readonly category?: string;
+  readonly tags?: readonly string[];
+}
+
+export type PromoEffect =
+  | {
+      readonly type: 'PERCENT_OFF_ORDER';
+      readonly percent: string;
+      readonly maxDiscount?: Money;
+    }
+  | {
+      readonly type: 'FIXED_OFF_ORDER';
+      readonly amount: Money;
+    }
+  | {
+      readonly type: 'PERCENT_OFF_SKU';
+      readonly targetSkus: readonly string[];
+      readonly percent: string;
+      readonly maxDiscount?: Money;
+    }
+  | {
+      readonly type: 'BOGO';
+      readonly buySku: string;
+      readonly buyQuantity: number;
+      readonly getSku: string;
+      readonly getQuantity: number;
+      readonly discountPercent?: string;
+    }
+  | {
+      readonly type: 'FREE_SHIPPING';
+    };
+
+export type ExclusivityGroup = string;
+
+export interface PromoRule {
+  readonly id: string;
+  readonly code?: string;
+  readonly name: string;
+  readonly priority: number;
+  readonly markets?: readonly string[];
+  readonly startsAt?: string;
+  readonly endsAt?: string;
+  readonly minSubtotal?: Money;
+  readonly exclusivityGroup?: ExclusivityGroup;
+  readonly stackable: boolean;
+  readonly effect: PromoEffect;
+}
+
+export type RejectionReason =
+  | 'MARKET_MISMATCH'
+  | 'NOT_ACTIVE'
+  | 'MIN_SUBTOTAL_NOT_MET'
+  | 'CURRENCY_MISMATCH'
+  | 'EXCLUSIVITY_CONFLICT'
+  | 'NO_ELIGIBLE_ITEMS'
+  | 'ZERO_DISCOUNT';
+
+export interface RejectedPromo {
+  readonly ruleId: string;
+  readonly reason: RejectionReason;
+  readonly detail: string;
+  readonly conflictingRuleId?: string;
+}
+
+export type AuditStage =
+  | 'MARKET_FILTER'
+  | 'PRIORITY_SORT'
+  | 'MUTUAL_EXCLUSION'
+  | 'PRORATION_APPLY'
+  | 'ZERO_FLOOR_CLAMP';
+
+export interface AuditEntry {
+  readonly stage: AuditStage;
+  readonly ruleId?: string;
+  readonly action: string;
+  readonly detail: string;
+  readonly discountAmount?: Money;
+  readonly skuAllocations?: Readonly<Record<string, Money>>;
+}
+
+export interface LineItemAdjustment {
+  readonly sku: string;
+  readonly quantity: number;
+  readonly originalSubtotal: Money;
+  readonly totalDiscount: Money;
+  readonly finalSubtotal: Money;
+  readonly appliedRuleIds: readonly string[];
+}
+
+export interface PromoEvaluationInput {
+  readonly market: string;
+  readonly currency: CurrencyCode;
+  readonly asOf: string;
+  readonly items: readonly CartItem[];
+  readonly shippingCost: Money;
+  readonly rules: readonly PromoRule[];
+}
+
+export interface PromoEvaluationResult {
+  readonly evaluationId: string;
+  readonly market: string;
+  readonly currency: CurrencyCode;
+  readonly asOf: string;
+  readonly originalSubtotal: Money;
+  readonly totalItemDiscount: Money;
+  readonly shippingCost: Money;
+  readonly shippingDiscount: Money;
+  readonly totalDiscount: Money;
+  readonly finalSubtotal: Money;
+  readonly finalShipping: Money;
+  readonly grandTotal: Money;
+  readonly lineItems: readonly LineItemAdjustment[];
+  readonly appliedRuleIds: readonly string[];
+  readonly rejectedPromos: readonly RejectedPromo[];
+  readonly auditTrail: readonly AuditEntry[];
+}
+
+export interface LineItemDiffDelta {
+  readonly sku: string;
+  readonly legacyFinalSubtotal: Money;
+  readonly candidateFinalSubtotal: Money;
+  readonly delta: Money;
+}
+
+export interface PromoDiffResult {
+  readonly legacyEvaluationId: string;
+  readonly candidateEvaluationId: string;
+  readonly isMatch: boolean;
+  readonly grandTotalDelta: Money;
+  readonly totalDiscountDelta: Money;
+  readonly addedRuleIds: readonly string[];
+  readonly removedRuleIds: readonly string[];
+  readonly lineItemDeltas: readonly LineItemDiffDelta[];
+  readonly legacyResult: PromoEvaluationResult;
+  readonly candidateResult: PromoEvaluationResult;
+}
+
+export class DomainValidationError extends Error {
+  public readonly code: string;
+
+  constructor(message: string, code = 'DOMAIN_VALIDATION_ERROR') {
+    super(message);
+    this.name = 'DomainValidationError';
+    this.code = code;
+  }
+}

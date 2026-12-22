@@ -1,0 +1,28 @@
+export { calculate, diff } from './domain/engine.js';
+export { prorateLargestRemainder, type ProrationTarget } from './domain/prorate.js';
+export {
+  DomainValidationError,
+  type AuditEntry,
+  type AuditStage,
+  type CartItem,
+  type CurrencyCode,
+  type ExclusivityGroup,
+  type LineItemAdjustment,
+  type LineItemDiffDelta,
+  type Money,
+  type PromoDiffResult,
+  type PromoEffect,
+  type PromoEvaluationInput,
+  type PromoEvaluationResult,
+  type PromoRule,
+  type RejectedPromo,
+  type RejectionReason,
+} from './domain/types.js';
+export { buildServer, type BuildServerOptions } from './api/server.js';
+export {
+  PROBLEM_CONTENT_TYPE,
+  createProblemDetails,
+  sendProblem,
+  type ProblemDetails,
+  type ProblemFieldError,
+} from './api/problem.js';
