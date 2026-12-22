@@ -118,13 +118,20 @@ function computeEvaluationId(
 interface WorkingLineItem {
   readonly sku: string;
   readonly quantity: number;
-  readonly unitPrice: Decimal;
   readonly originalSubtotal: Decimal;
   remainingSubtotal: Decimal;
   totalDiscount: Decimal;
-  /** Units already used by a BOGO rule, as either a buy or a get unit. */
-  bogoUnitsUsed: number;
+  /** Units not yet used by a BOGO rule, as either a buy or a get unit. */
+  bogoUnitsLeft: number;
+  /** Current value of those units, net of the other discounts applied so far. */
+  bogoUnitsLeftValue: Decimal;
   readonly appliedRuleIds: string[];
+}
+
+function consumeBogoUnits(line: WorkingLineItem, units: number): void {
+  const unitsLeft = line.bogoUnitsLeft - units;
+  line.bogoUnitsLeftValue = line.bogoUnitsLeftValue.mul(unitsLeft).div(line.bogoUnitsLeft);
+  line.bogoUnitsLeft = unitsLeft;
 }
 
 function validateAndNormalizeInput(input: PromoEvaluationInput): {
@@ -188,11 +195,11 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
     workingLines.push({
       sku: item.sku,
       quantity: item.quantity,
-      unitPrice,
       originalSubtotal,
       remainingSubtotal: originalSubtotal,
       totalDiscount: ZERO,
-      bogoUnitsUsed: 0,
+      bogoUnitsLeft: item.quantity,
+      bogoUnitsLeftValue: unitPrice.mul(item.quantity),
       appliedRuleIds: [],
     });
   }
@@ -443,6 +450,12 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       }
       const clampedAlloc = Decimal.min(rawAlloc, line.remainingSubtotal);
       if (clampedAlloc.gt(ZERO)) {
+        if (rule.effect.type !== 'BOGO') {
+          // A line discount lowers every unit's value by the same proportion
+          line.bogoUnitsLeftValue = line.bogoUnitsLeftValue
+            .mul(line.remainingSubtotal.minus(clampedAlloc))
+            .div(line.remainingSubtotal);
+        }
         line.remainingSubtotal = line.remainingSubtotal.minus(clampedAlloc);
         line.totalDiscount = line.totalDiscount.plus(clampedAlloc);
         line.appliedRuleIds.push(rule.id);
@@ -662,15 +675,13 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       }
 
       // Each unit can take part in only one BOGO offer, as a buy or a get unit
-      const availableBuyUnits = buyLine.quantity - buyLine.bogoUnitsUsed;
-      const availableGetUnits = getLine.quantity - getLine.bogoUnitsUsed;
       let eligibleGetUnits = 0;
       if (effect.buySku === effect.getSku) {
         const bundleSize = effect.buyQuantity + effect.getQuantity;
-        eligibleGetUnits = Math.floor(availableBuyUnits / bundleSize) * effect.getQuantity;
+        eligibleGetUnits = Math.floor(buyLine.bogoUnitsLeft / bundleSize) * effect.getQuantity;
       } else {
-        const bundles = Math.floor(availableBuyUnits / effect.buyQuantity);
-        eligibleGetUnits = Math.min(availableGetUnits, bundles * effect.getQuantity);
+        const bundles = Math.floor(buyLine.bogoUnitsLeft / effect.buyQuantity);
+        eligibleGetUnits = Math.min(getLine.bogoUnitsLeft, bundles * effect.getQuantity);
       }
 
       if (eligibleGetUnits <= 0) {
@@ -681,10 +692,10 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       }
 
       const discountPercent = new Decimal(effect.discountPercent ?? '100');
-      const rawDiscount = getLine.unitPrice
+      const rawDiscount = getLine.bogoUnitsLeftValue
         .mul(eligibleGetUnits)
         .mul(discountPercent)
-        .div(HUNDRED)
+        .div(HUNDRED.mul(getLine.bogoUnitsLeft))
         .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
       const boundedDiscount = Decimal.min(rawDiscount, getLine.remainingSubtotal);
 
@@ -695,8 +706,11 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
         continue;
       }
 
-      buyLine.bogoUnitsUsed += Math.ceil(eligibleGetUnits / effect.getQuantity) * effect.buyQuantity;
-      getLine.bogoUnitsUsed += eligibleGetUnits;
+      consumeBogoUnits(getLine, eligibleGetUnits);
+      consumeBogoUnits(
+        buyLine,
+        Math.ceil(eligibleGetUnits / effect.getQuantity) * effect.buyQuantity,
+      );
 
       const allocations = new Map<string, Decimal>([[getLine.sku, boundedDiscount]]);
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);

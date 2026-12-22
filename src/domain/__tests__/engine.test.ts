@@ -430,6 +430,59 @@ describe('BOGO unit consumption', () => {
     expect(result.appliedRuleIds).toEqual(['REAL']);
     expect(result.totalItemDiscount.amount).toBe('10.00');
   });
+
+  const percentOff = (id: string, priority: number, percent: string): PromoRule => ({
+    id, name: id, priority, stackable: true, effect: { type: 'PERCENT_OFF_ORDER', percent },
+  });
+
+  it.each([
+    ['before', 1],
+    ['after', 3],
+  ])('charges 5.00 for two 10.00 items when a half-price rule applies %s BOGO', (_label, percentPriority) => {
+    const result = calculate(makeBaseInput({
+      items: [item('A', 2)],
+      rules: [percentOff('HALF', percentPriority, '50'), bogo('BOGO', 2, 'A', 1, 'A', 1)],
+    }));
+    expect(result.appliedRuleIds).toHaveLength(2);
+    expect(result.finalSubtotal.amount).toBe('5.00');
+  });
+
+  it('spreads a fixed discount over the units before pricing the free one', () => {
+    // $30 - $10 = $20 across three units, so the free unit is worth $6.67.
+    const result = calculate(makeBaseInput({
+      items: [item('A', 3)],
+      rules: [
+        {
+          id: 'TEN', name: '$10 off', priority: 1, stackable: true,
+          effect: { type: 'FIXED_OFF_ORDER', amount: { amount: '10.00', currency: 'USD' } },
+        },
+        bogo('BOGO', 2, 'A', 2, 'A', 1),
+      ],
+    }));
+    expect(result.finalSubtotal.amount).toBe('13.33');
+  });
+
+  it('does not lower the price of remaining units because another BOGO made one free', () => {
+    const result = calculate(makeBaseInput({
+      items: [item('A', 1), item('B', 2), item('C', 1)],
+      rules: [bogo('AB', 1, 'A', 1, 'B', 1), bogo('CB', 2, 'C', 1, 'B', 1)],
+    }));
+    expect(result.appliedRuleIds).toEqual(['AB', 'CB']);
+    expect(result.totalItemDiscount.amount).toBe('20.00');
+  });
+
+  it('prices remaining units correctly when a discount lands between two BOGO rules', () => {
+    // B: one free, the other halved to $5 and then free. A and C are halved to $5 each.
+    const result = calculate(makeBaseInput({
+      items: [item('A', 1), item('B', 2), item('C', 1)],
+      rules: [
+        bogo('AB', 1, 'A', 1, 'B', 1),
+        percentOff('HALF', 2, '50'),
+        bogo('CB', 3, 'C', 1, 'B', 1),
+      ],
+    }));
+    expect(result.finalSubtotal.amount).toBe('10.00');
+  });
 });
 
 describe('diff()', () => {
