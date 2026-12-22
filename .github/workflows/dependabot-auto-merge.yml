@@ -46,7 +46,7 @@ jobs:
 
       - name: Checkout Dependabot PR commit
         if: steps.eligibility.outputs.eligible == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
