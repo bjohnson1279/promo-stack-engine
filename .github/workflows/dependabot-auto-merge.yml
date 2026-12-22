@@ -1,17 +1,22 @@
 name: Dependabot Auto-Merge
 
 on:
-  pull_request:
+  pull_request_target:
     branches:
       - main
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
 
 permissions:
   contents: write
   pull-requests: write
 
 jobs:
-  dependabot:
-    name: Verify & Auto-Merge Minor/Patch Updates
+  dependabot-auto-merge:
+    name: Verify & Auto-Merge Dependabot PRs
     runs-on: ubuntu-latest
     if: github.actor == 'dependabot[bot]'
     steps:
@@ -21,34 +26,60 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Checkout PR
+      - name: Determine auto-merge eligibility
+        id: eligibility
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          ALERT_STATE: ${{ steps.metadata.outputs.alert-state }}
+          GHSA_ID: ${{ steps.metadata.outputs.ghsa-id }}
+        run: |
+          if [ -n "$ALERT_STATE" ] || [ -n "$GHSA_ID" ]; then
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+            echo "reason=security-alert" >> "$GITHUB_OUTPUT"
+          elif [ "$UPDATE_TYPE" = "version-update:semver-patch" ] || [ "$UPDATE_TYPE" = "version-update:semver-minor" ]; then
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+            echo "reason=$UPDATE_TYPE" >> "$GITHUB_OUTPUT"
+          else
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            echo "reason=non-security-major-update" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Dependabot PR commit
+        if: steps.eligibility.outputs.eligible == 'true'
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Setup Node.js 22
+        if: steps.eligibility.outputs.eligible == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
       - name: Install dependencies
+        if: steps.eligibility.outputs.eligible == 'true'
         run: npm ci
 
       - name: Typecheck
+        if: steps.eligibility.outputs.eligible == 'true'
         run: npm run typecheck
 
-      - name: Run tests
+      - name: Run unit & integration tests
+        if: steps.eligibility.outputs.eligible == 'true'
         run: npm test
 
-      - name: Build
+      - name: Build distribution bundle
+        if: steps.eligibility.outputs.eligible == 'true'
         run: npm run build
 
-      - name: Auto-approve and enable squash auto-merge for minor/patch updates
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+      - name: Approve and enable auto-merge (squash)
+        if: steps.eligibility.outputs.eligible == 'true'
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REASON: ${{ steps.eligibility.outputs.reason }}
         run: |
-          gh pr review --approve "$PR_URL"
+          echo "Auto-merging Dependabot PR (reason: $REASON)"
+          gh pr review --approve "$PR_URL" || echo "Approval skipped (check repo workflow approval permissions)"
           gh pr merge --auto --squash "$PR_URL"

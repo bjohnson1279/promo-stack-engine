@@ -1,0 +1,43 @@
+name: Update Dependabot PRs on Default Branch Changes
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: dependabot-update-prs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rebase-dependabot-prs:
+    name: Rebase open Dependabot PRs against main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Dependabot rebase on open PRs targeting main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          PR_NUMBERS=$(gh pr list \
+            --repo "$REPO" \
+            --base main \
+            --state open \
+            --author "app/dependabot" \
+            --json number \
+            --jq '.[].number')
+
+          if [ -z "$PR_NUMBERS" ]; then
+            echo "No open Dependabot pull requests targeting main."
+            exit 0
+          fi
+
+          for PR_NUM in $PR_NUMBERS; do
+            echo "Requesting Dependabot rebase for PR #$PR_NUM..."
+            gh pr comment "$PR_NUM" --repo "$REPO" --body "@dependabot rebase"
+          done
