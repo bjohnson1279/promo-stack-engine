@@ -6,6 +6,10 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
     groups:
+      zod-ecosystem:
+        patterns:
+          - "zod"
+          - "fastify-type-provider-zod"
       minor-and-patch:
         update-types:
           - minor
