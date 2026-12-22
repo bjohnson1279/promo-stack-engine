@@ -63,6 +63,15 @@ function parseIsoTimestamp(raw: string, fieldName: string): number {
   return ms;
 }
 
+function normalizeCode(code: string): string {
+  return code.trim().toUpperCase();
+}
+
+function normalizeCodes(codes: readonly string[] | undefined): string[] {
+  const unique = new Set((codes ?? []).map(normalizeCode).filter((code) => code !== ''));
+  return [...unique].sort(compareAscii);
+}
+
 function canonicalizeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(canonicalizeValue);
@@ -88,6 +97,7 @@ function computeEvaluationId(
   asOf: string,
   shippingCost: Money,
   normalizedItems: readonly CartItem[],
+  codes: readonly string[],
   sortedRules: readonly PromoRule[],
 ): string {
   const canonicalPayload = canonicalizeValue({
@@ -96,6 +106,8 @@ function computeEvaluationId(
     asOf,
     shippingCost,
     items: normalizedItems,
+    // Omitted when empty so evaluations without codes keep their existing IDs
+    ...(codes.length > 0 ? { codes } : {}),
     rules: sortedRules,
   });
   return createHash('sha256')
@@ -110,6 +122,8 @@ interface WorkingLineItem {
   readonly originalSubtotal: Decimal;
   remainingSubtotal: Decimal;
   totalDiscount: Decimal;
+  /** Units already used by a BOGO rule, as either a buy or a get unit. */
+  bogoUnitsUsed: number;
   readonly appliedRuleIds: string[];
 }
 
@@ -178,6 +192,7 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
       originalSubtotal,
       remainingSubtotal: originalSubtotal,
       totalDiscount: ZERO,
+      bogoUnitsUsed: 0,
       appliedRuleIds: [],
     });
   }
@@ -277,11 +292,14 @@ function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): s
  * Deterministic, stateless, zero-I/O promotional stacking evaluation engine.
  *
  * 5-stage pipeline:
- *   1. MARKET_FILTER    — market, schedule (asOf), currency, and minSubtotal eligibility
+ *   1. MARKET_FILTER    — market, schedule (asOf), coupon code, currency, and minSubtotal eligibility
  *   2. PRIORITY_SORT    — deterministic priority ascending, then rule.id ascending
  *   3. MUTUAL_EXCLUSION — exclusivityGroup and non-stackable conflict resolution
  *   4. PRORATION_APPLY  — Largest Remainder penny-exact proration & effect application
  *   5. ZERO_FLOOR_CLAMP — clamp line/shipping totals >= 0.00 & emit final audit summary
+ *
+ * Stages 3 and 4 run together, one rule at a time, so that only a rule that
+ * actually applied a discount can exclude a later one.
  */
 export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
   const {
@@ -292,12 +310,15 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     canonicalRules,
   } = validateAndNormalizeInput(input);
 
+  const codes = normalizeCodes(input.codes);
+
   const evaluationId = computeEvaluationId(
     input.market,
     input.currency,
     input.asOf,
     toMoney(shippingCost, input.currency),
     normalizedItems,
+    codes,
     canonicalRules,
   );
 
@@ -310,7 +331,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
   const auditTrail: AuditEntry[] = [];
 
   // -------------------------------------------------------------------------
-  // Stage 1: MARKET_FILTER (market, active window, currency, minSubtotal)
+  // Stage 1: MARKET_FILTER (market, active window, coupon code, currency, minSubtotal)
   // -------------------------------------------------------------------------
   const eligibleAfterFilter: PromoRule[] = [];
 
@@ -327,6 +348,13 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     if (asOfMs < startsMs || asOfMs > endsMs) {
       const detail = `Rule "${rule.id}" is not active at ${input.asOf}`;
       rejectedPromos.push({ ruleId: rule.id, reason: 'NOT_ACTIVE', detail });
+      auditTrail.push({ stage: 'MARKET_FILTER', ruleId: rule.id, action: 'REJECT', detail });
+      continue;
+    }
+
+    if (rule.code !== undefined && !codes.includes(normalizeCode(rule.code))) {
+      const detail = `Rule "${rule.id}" requires a coupon code that was not provided`;
+      rejectedPromos.push({ ruleId: rule.id, reason: 'CODE_NOT_PROVIDED', detail });
       auditTrail.push({ stage: 'MARKET_FILTER', ruleId: rule.id, action: 'REJECT', detail });
       continue;
     }
@@ -362,7 +390,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       stage: 'MARKET_FILTER',
       ruleId: rule.id,
       action: 'PASS',
-      detail: `Rule "${rule.id}" passed market, schedule, currency, and subtotal checks`,
+      detail: `Rule "${rule.id}" passed market, schedule, coupon code, currency, and subtotal checks`,
     });
   }
 
@@ -386,68 +414,11 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
   });
 
   // -------------------------------------------------------------------------
-  // Stage 3: MUTUAL_EXCLUSION (exclusivityGroup & stackable enforcement)
-  // -------------------------------------------------------------------------
-  const selectedRules: PromoRule[] = [];
-  const claimedGroups = new Map<string, string>();
-  let lockedByNonStackableId: string | null = null;
-
-  for (const rule of sortedEligible) {
-    if (lockedByNonStackableId !== null) {
-      const detail = `Rule "${rule.id}" conflicts with higher-priority non-stackable rule "${lockedByNonStackableId}"`;
-      rejectedPromos.push({
-        ruleId: rule.id,
-        reason: 'EXCLUSIVITY_CONFLICT',
-        detail,
-        conflictingRuleId: lockedByNonStackableId,
-      });
-      auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
-      continue;
-    }
-
-    if (!rule.stackable && selectedRules.length > 0) {
-      const firstSelected = selectedRules[0]!;
-      const detail = `Non-stackable rule "${rule.id}" cannot stack with higher-priority rule "${firstSelected.id}"`;
-      rejectedPromos.push({
-        ruleId: rule.id,
-        reason: 'EXCLUSIVITY_CONFLICT',
-        detail,
-        conflictingRuleId: firstSelected.id,
-      });
-      auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
-      continue;
-    }
-
-    if (rule.exclusivityGroup !== undefined) {
-      const existingWinner = claimedGroups.get(rule.exclusivityGroup);
-      if (existingWinner !== undefined) {
-        const detail = `Rule "${rule.id}" conflicts with rule "${existingWinner}" in exclusivity group "${rule.exclusivityGroup}"`;
-        rejectedPromos.push({
-          ruleId: rule.id,
-          reason: 'EXCLUSIVITY_CONFLICT',
-          detail,
-          conflictingRuleId: existingWinner,
-        });
-        auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
-        continue;
-      }
-      claimedGroups.set(rule.exclusivityGroup, rule.id);
-    }
-
-    selectedRules.push(rule);
-    if (!rule.stackable) {
-      lockedByNonStackableId = rule.id;
-    }
-    auditTrail.push({
-      stage: 'MUTUAL_EXCLUSION',
-      ruleId: rule.id,
-      action: 'ACCEPT',
-      detail: `Rule "${rule.id}" admitted for application`,
-    });
-  }
-
-  // -------------------------------------------------------------------------
-  // Stage 4: PRORATION_APPLY
+  // Stages 3 and 4, per rule in priority order:
+  //   MUTUAL_EXCLUSION (exclusivityGroup & stackable enforcement)
+  //   PRORATION_APPLY  (effect application)
+  // A rule claims its exclusivity only in markApplied, so a rule that produces
+  // no discount never blocks a later one.
   // -------------------------------------------------------------------------
   const appliedRuleIds: string[] = [];
   let shippingDiscount = ZERO;
@@ -483,7 +454,67 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     return { appliedTotal, allocationRecord };
   };
 
-  for (const rule of selectedRules) {
+  const claimedGroups = new Map<string, string>();
+  let lockedByNonStackableId: string | null = null;
+
+  const markApplied = (rule: PromoRule): void => {
+    appliedRuleIds.push(rule.id);
+    if (rule.exclusivityGroup !== undefined) {
+      claimedGroups.set(rule.exclusivityGroup, rule.id);
+    }
+    if (!rule.stackable) {
+      lockedByNonStackableId = rule.id;
+    }
+  };
+
+  for (const rule of sortedEligible) {
+    if (lockedByNonStackableId !== null) {
+      const detail = `Rule "${rule.id}" conflicts with higher-priority non-stackable rule "${lockedByNonStackableId}"`;
+      rejectedPromos.push({
+        ruleId: rule.id,
+        reason: 'EXCLUSIVITY_CONFLICT',
+        detail,
+        conflictingRuleId: lockedByNonStackableId,
+      });
+      auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
+      continue;
+    }
+
+    if (!rule.stackable && appliedRuleIds.length > 0) {
+      const firstAppliedId = appliedRuleIds[0]!;
+      const detail = `Non-stackable rule "${rule.id}" cannot stack with higher-priority rule "${firstAppliedId}"`;
+      rejectedPromos.push({
+        ruleId: rule.id,
+        reason: 'EXCLUSIVITY_CONFLICT',
+        detail,
+        conflictingRuleId: firstAppliedId,
+      });
+      auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
+      continue;
+    }
+
+    if (rule.exclusivityGroup !== undefined) {
+      const existingWinner = claimedGroups.get(rule.exclusivityGroup);
+      if (existingWinner !== undefined) {
+        const detail = `Rule "${rule.id}" conflicts with rule "${existingWinner}" in exclusivity group "${rule.exclusivityGroup}"`;
+        rejectedPromos.push({
+          ruleId: rule.id,
+          reason: 'EXCLUSIVITY_CONFLICT',
+          detail,
+          conflictingRuleId: existingWinner,
+        });
+        auditTrail.push({ stage: 'MUTUAL_EXCLUSION', ruleId: rule.id, action: 'REJECT', detail });
+        continue;
+      }
+    }
+
+    auditTrail.push({
+      stage: 'MUTUAL_EXCLUSION',
+      ruleId: rule.id,
+      action: 'ACCEPT',
+      detail: `Rule "${rule.id}" admitted for application`,
+    });
+
     const effect = rule.effect;
 
     if (effect.type === 'PERCENT_OFF_ORDER') {
@@ -522,7 +553,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       );
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      appliedRuleIds.push(rule.id);
+      markApplied(rule);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -563,7 +594,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       );
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      appliedRuleIds.push(rule.id);
+      markApplied(rule);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -611,7 +642,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       );
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      appliedRuleIds.push(rule.id);
+      markApplied(rule);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -630,17 +661,20 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
         continue;
       }
 
+      // Each unit can take part in only one BOGO offer, as a buy or a get unit
+      const availableBuyUnits = buyLine.quantity - buyLine.bogoUnitsUsed;
+      const availableGetUnits = getLine.quantity - getLine.bogoUnitsUsed;
       let eligibleGetUnits = 0;
       if (effect.buySku === effect.getSku) {
         const bundleSize = effect.buyQuantity + effect.getQuantity;
-        eligibleGetUnits = Math.floor(buyLine.quantity / bundleSize) * effect.getQuantity;
+        eligibleGetUnits = Math.floor(availableBuyUnits / bundleSize) * effect.getQuantity;
       } else {
-        const bundles = Math.floor(buyLine.quantity / effect.buyQuantity);
-        eligibleGetUnits = Math.min(getLine.quantity, bundles * effect.getQuantity);
+        const bundles = Math.floor(availableBuyUnits / effect.buyQuantity);
+        eligibleGetUnits = Math.min(availableGetUnits, bundles * effect.getQuantity);
       }
 
       if (eligibleGetUnits <= 0) {
-        const detail = `BOGO rule "${rule.id}" quantity threshold not met`;
+        const detail = `BOGO rule "${rule.id}" quantity threshold not met by units not already used in another BOGO`;
         rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
         auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
         continue;
@@ -661,10 +695,13 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
         continue;
       }
 
+      buyLine.bogoUnitsUsed += Math.ceil(eligibleGetUnits / effect.getQuantity) * effect.buyQuantity;
+      getLine.bogoUnitsUsed += eligibleGetUnits;
+
       const allocations = new Map<string, Decimal>([[getLine.sku, boundedDiscount]]);
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      appliedRuleIds.push(rule.id);
+      markApplied(rule);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -684,7 +721,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       const discount = remainingShipping;
       shippingDiscount = shippingDiscount.plus(discount);
       remainingShipping = ZERO;
-      appliedRuleIds.push(rule.id);
+      markApplied(rule);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,

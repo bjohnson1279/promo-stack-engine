@@ -279,6 +279,159 @@ describe('calculate()', () => {
   });
 });
 
+describe('coupon codes', () => {
+  const vip: PromoRule = {
+    id: 'VIP',
+    code: 'VIP50',
+    name: '50% off with code',
+    priority: 1,
+    stackable: true,
+    effect: { type: 'PERCENT_OFF_ORDER', percent: '50' },
+  };
+
+  it.each([
+    ['no codes field', undefined],
+    ['empty codes', []],
+    ['a different code', ['OTHER']],
+    ['a blank code', ['  ']],
+  ])('rejects a coded rule given %s', (_label, codes) => {
+    const result = calculate(makeBaseInput({ rules: [vip], ...(codes ? { codes } : {}) }));
+
+    expect(result.appliedRuleIds).toEqual([]);
+    expect(result.totalDiscount.amount).toBe('0.00');
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'VIP', reason: 'CODE_NOT_PROVIDED' }),
+    ]);
+  });
+
+  it('does not reveal the required code when rejecting', () => {
+    const result = calculate(makeBaseInput({ rules: [vip] }));
+    expect(JSON.stringify(result)).not.toContain('VIP50');
+  });
+
+  it('applies a coded rule when the code matches, ignoring case and outer whitespace', () => {
+    const result = calculate(makeBaseInput({ rules: [vip], codes: [' vip50 '] }));
+    expect(result.appliedRuleIds).toEqual(['VIP']);
+    expect(result.totalItemDiscount.amount).toBe('15.00');
+  });
+
+  it('hashes equivalent code lists identically and different ones differently', () => {
+    const idFor = (codes?: string[]) =>
+      calculate(makeBaseInput({ rules: [vip], ...(codes ? { codes } : {}) })).evaluationId;
+
+    expect(idFor(['b', 'A', 'a'])).toBe(idFor(['A', 'B']));
+    expect(idFor([])).toBe(idFor());
+    expect(idFor(['VIP50'])).not.toBe(idFor());
+  });
+});
+
+describe('rules that do not apply claim no exclusivity', () => {
+  const missingSku: PromoRule['effect'] = {
+    type: 'PERCENT_OFF_SKU',
+    targetSkus: ['NOT-IN-CART'],
+    percent: '10',
+  };
+  const good: PromoRule = {
+    id: 'GOOD',
+    name: '20% off',
+    priority: 2,
+    stackable: true,
+    effect: { type: 'PERCENT_OFF_ORDER', percent: '20' },
+  };
+
+  it('lets a later rule apply after a non-stackable rule finds no eligible items', () => {
+    const dead: PromoRule = {
+      id: 'DEAD', name: 'dead', priority: 1, stackable: false, effect: missingSku,
+    };
+    const result = calculate(makeBaseInput({ rules: [dead, good] }));
+
+    expect(result.appliedRuleIds).toEqual(['GOOD']);
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'DEAD', reason: 'NO_ELIGIBLE_ITEMS' }),
+    ]);
+  });
+
+  it('lets a later group member apply after the first finds no eligible items', () => {
+    const dead: PromoRule = {
+      id: 'DEAD', name: 'dead', priority: 1, stackable: true, exclusivityGroup: 'G', effect: missingSku,
+    };
+    const result = calculate(makeBaseInput({ rules: [dead, { ...good, exclusivityGroup: 'G' }] }));
+    expect(result.appliedRuleIds).toEqual(['GOOD']);
+  });
+
+  it('lets a non-stackable rule apply when every earlier rule was skipped', () => {
+    const dead: PromoRule = {
+      id: 'DEAD', name: 'dead', priority: 1, stackable: true, effect: missingSku,
+    };
+    const result = calculate(makeBaseInput({ rules: [dead, { ...good, stackable: false }] }));
+    expect(result.appliedRuleIds).toEqual(['GOOD']);
+  });
+
+  it('still blocks later rules once a non-stackable rule has applied', () => {
+    const first: PromoRule = { ...good, id: 'FIRST', priority: 1, stackable: false };
+    const result = calculate(makeBaseInput({ rules: [first, good] }));
+    expect(result.appliedRuleIds).toEqual(['FIRST']);
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({
+        ruleId: 'GOOD', reason: 'EXCLUSIVITY_CONFLICT', conflictingRuleId: 'FIRST',
+      }),
+    ]);
+  });
+});
+
+describe('BOGO unit consumption', () => {
+  const item = (sku: string, quantity: number): CartItem => ({
+    sku, quantity, unitPrice: { amount: '10.00', currency: 'USD' },
+  });
+  const bogo = (
+    id: string, priority: number, buySku: string, buyQuantity: number, getSku: string,
+    getQuantity: number, discountPercent = '100',
+  ): PromoRule => ({
+    id, name: id, priority, stackable: true,
+    effect: { type: 'BOGO', buySku, buyQuantity, getSku, getQuantity, discountPercent },
+  });
+
+  it('does not make everything free when two BOGO rules mirror each other', () => {
+    const result = calculate(makeBaseInput({
+      items: [item('A', 2), item('B', 2)],
+      rules: [bogo('AB', 1, 'A', 1, 'B', 1), bogo('BA', 2, 'B', 1, 'A', 1)],
+    }));
+    expect(result.appliedRuleIds).toEqual(['AB']);
+    expect(result.totalItemDiscount.amount).toBe('20.00');
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'BA', reason: 'NO_ELIGIBLE_ITEMS' }),
+    ]);
+  });
+
+  it('does not discount the same units under two same-SKU BOGO rules', () => {
+    const result = calculate(makeBaseInput({
+      items: [item('A', 2)],
+      rules: [bogo('ONE', 1, 'A', 1, 'A', 1, '50'), bogo('TWO', 2, 'A', 1, 'A', 1, '50')],
+    }));
+    expect(result.appliedRuleIds).toEqual(['ONE']);
+    expect(result.totalItemDiscount.amount).toBe('5.00');
+  });
+
+  it('leaves unused units available to a later BOGO rule', () => {
+    // AB is limited by the single B, so it uses one A and leaves two for AA.
+    const result = calculate(makeBaseInput({
+      items: [item('A', 3), item('B', 1)],
+      rules: [bogo('AB', 1, 'A', 1, 'B', 1), bogo('AA', 2, 'A', 1, 'A', 1)],
+    }));
+    expect(result.appliedRuleIds).toEqual(['AB', 'AA']);
+    expect(result.totalItemDiscount.amount).toBe('20.00');
+  });
+
+  it('uses no units when a BOGO rule produces no discount', () => {
+    const result = calculate(makeBaseInput({
+      items: [item('A', 2)],
+      rules: [bogo('ZERO', 1, 'A', 1, 'A', 1, '0'), bogo('REAL', 2, 'A', 1, 'A', 1)],
+    }));
+    expect(result.appliedRuleIds).toEqual(['REAL']);
+    expect(result.totalItemDiscount.amount).toBe('10.00');
+  });
+});
+
 describe('diff()', () => {
   it('reports exact match when legacy and candidate rules produce identical outcomes', () => {
     const base = {

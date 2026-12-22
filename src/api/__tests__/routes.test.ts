@@ -101,6 +101,41 @@ describe('Fastify REST API routes', () => {
     expect(body.appliedRuleIds).toEqual(['SAVE15', 'FREESHIP']);
   });
 
+  it('passes submitted coupon codes to evaluate and diff', async () => {
+    const rule = {
+      id: 'VIP',
+      code: 'VIP50',
+      name: '50% off with code',
+      priority: 1,
+      stackable: true,
+      effect: { type: 'PERCENT_OFF_ORDER', percent: '50' },
+    };
+    const cart = {
+      market: 'US',
+      currency: 'USD',
+      asOf: '2026-06-15T12:00:00.000Z',
+      shippingCost: { amount: '0.00', currency: 'USD' },
+      items: [{ sku: 'ITEM-1', quantity: 1, unitPrice: { amount: '100.00', currency: 'USD' } }],
+    };
+    const post = async (url: string, payload: object) => {
+      const res = await app.inject({ method: 'POST', url, payload });
+      expect(res.statusCode).toBe(200);
+      return res.json();
+    };
+
+    const without = await post('/v1/promotions/evaluate', { ...cart, rules: [rule] });
+    expect(without.grandTotal.amount).toBe('100.00');
+    expect(without.rejectedPromos[0].reason).toBe('CODE_NOT_PROVIDED');
+
+    const withCode = await post('/v1/promotions/evaluate', { ...cart, codes: ['VIP50'], rules: [rule] });
+    expect(withCode.grandTotal.amount).toBe('50.00');
+
+    const compared = await post('/v1/promotions/diff', {
+      ...cart, codes: ['VIP50'], legacyRules: [], candidateRules: [rule],
+    });
+    expect(compared.addedRuleIds).toEqual(['VIP']);
+  });
+
   it('POST /v1/promotions/diff returns shadow-validation diff result', async () => {
     const res = await app.inject({
       method: 'POST',
