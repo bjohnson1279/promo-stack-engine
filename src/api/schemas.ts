@@ -79,6 +79,7 @@ export const PromoEvaluationInputSchema = z.object({
   asOf: z.string().datetime({ offset: true }),
   items: z.array(CartItemSchema),
   shippingCost: MoneySchema,
+  codes: z.array(z.string().min(1)).optional(),
   rules: z.array(PromoRuleSchema),
 });
 
@@ -88,6 +89,7 @@ export const PromoDiffInputSchema = z.object({
   asOf: z.string().datetime({ offset: true }),
   items: z.array(CartItemSchema),
   shippingCost: MoneySchema,
+  codes: z.array(z.string().min(1)).optional(),
   legacyRules: z.array(PromoRuleSchema),
   candidateRules: z.array(PromoRuleSchema),
 });
@@ -95,6 +97,7 @@ export const PromoDiffInputSchema = z.object({
 export const RejectionReasonSchema = z.enum([
   'MARKET_MISMATCH',
   'NOT_ACTIVE',
+  'CODE_NOT_PROVIDED',
   'MIN_SUBTOTAL_NOT_MET',
   'CURRENCY_MISMATCH',
   'EXCLUSIVITY_CONFLICT',

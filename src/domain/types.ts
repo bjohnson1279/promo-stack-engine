@@ -45,6 +45,7 @@ export type ExclusivityGroup = string;
 
 export interface PromoRule {
   readonly id: string;
+  /** When set, the rule applies only if the evaluation input includes this code. */
   readonly code?: string;
   readonly name: string;
   readonly priority: number;
@@ -60,6 +61,7 @@ export interface PromoRule {
 export type RejectionReason =
   | 'MARKET_MISMATCH'
   | 'NOT_ACTIVE'
+  | 'CODE_NOT_PROVIDED'
   | 'MIN_SUBTOTAL_NOT_MET'
   | 'CURRENCY_MISMATCH'
   | 'EXCLUSIVITY_CONFLICT'
@@ -104,6 +106,8 @@ export interface PromoEvaluationInput {
   readonly asOf: string;
   readonly items: readonly CartItem[];
   readonly shippingCost: Money;
+  /** Coupon codes the shopper entered. Matching ignores case and surrounding whitespace. */
+  readonly codes?: readonly string[];
   readonly rules: readonly PromoRule[];
 }
 
