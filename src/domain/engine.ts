@@ -6,6 +6,7 @@ import {
   type AuditEntry,
   type CartItem,
   type CurrencyCode,
+  type ItemSelector,
   type LineItemAdjustment,
   type LineItemDiffDelta,
   type Money,
@@ -117,6 +118,8 @@ function computeEvaluationId(
 
 interface WorkingLineItem {
   readonly sku: string;
+  readonly category?: string;
+  readonly tags?: readonly string[];
   readonly quantity: number;
   readonly originalSubtotal: Decimal;
   remainingSubtotal: Decimal;
@@ -126,6 +129,35 @@ interface WorkingLineItem {
   /** Current value of those units, net of the other discounts applied so far. */
   bogoUnitsLeftValue: Decimal;
   readonly appliedRuleIds: string[];
+}
+
+function validateSelector(selector: ItemSelector, fieldName: string): void {
+  const values = [
+    ...(selector.skus ?? []),
+    ...(selector.categories ?? []),
+    ...(selector.tags ?? []),
+  ];
+  if (values.length === 0) {
+    throw new DomainValidationError(`${fieldName} must list at least one SKU, category, or tag`);
+  }
+  if (values.some((value) => !value.trim())) {
+    throw new DomainValidationError(`${fieldName} values must be non-empty`);
+  }
+}
+
+function matchesSelector(line: WorkingLineItem, selector: ItemSelector): boolean {
+  return (
+    (selector.skus?.includes(line.sku) ?? false) ||
+    (line.category !== undefined && (selector.categories?.includes(line.category) ?? false)) ||
+    (line.tags?.some((tag) => selector.tags?.includes(tag)) ?? false)
+  );
+}
+
+function isInScope(line: WorkingLineItem, rule: PromoRule): boolean {
+  return (
+    (rule.appliesTo === undefined || matchesSelector(line, rule.appliesTo)) &&
+    (rule.excludes === undefined || !matchesSelector(line, rule.excludes))
+  );
 }
 
 function consumeBogoUnits(line: WorkingLineItem, units: number): void {
@@ -194,6 +226,8 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
 
     workingLines.push({
       sku: item.sku,
+      ...(item.category !== undefined ? { category: item.category } : {}),
+      ...(item.tags !== undefined ? { tags: item.tags } : {}),
       quantity: item.quantity,
       originalSubtotal,
       remainingSubtotal: originalSubtotal,
@@ -224,6 +258,12 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
     }
     if (rule.minSubtotal !== undefined) {
       parseNonNegativeDecimal(rule.minSubtotal.amount, `rules[${rule.id}].minSubtotal.amount`);
+    }
+    if (rule.appliesTo !== undefined) {
+      validateSelector(rule.appliesTo, `rules[${rule.id}].appliesTo`);
+    }
+    if (rule.excludes !== undefined) {
+      validateSelector(rule.excludes, `rules[${rule.id}].excludes`);
     }
 
     switch (rule.effect.type) {
@@ -431,11 +471,6 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
   let shippingDiscount = ZERO;
   let remainingShipping = shippingCost;
 
-  const lineBySku = new Map<string, WorkingLineItem>();
-  for (const line of workingLines) {
-    lineBySku.set(line.sku, line);
-  }
-
   const applySkuAllocations = (
     rule: PromoRule,
     allocations: Map<string, Decimal>,
@@ -529,9 +564,17 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     });
 
     const effect = rule.effect;
+    const scopedLines = workingLines.filter((line) => isInScope(line, rule));
+
+    if ((rule.appliesTo !== undefined || rule.excludes !== undefined) && scopedLines.length === 0) {
+      const detail = `No cart items are targeted by rule "${rule.id}"`;
+      rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+      auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+      continue;
+    }
 
     if (effect.type === 'PERCENT_OFF_ORDER') {
-      const eligibleLines = workingLines.filter((line) => line.remainingSubtotal.gt(ZERO));
+      const eligibleLines = scopedLines.filter((line) => line.remainingSubtotal.gt(ZERO));
       if (eligibleLines.length === 0) {
         const detail = `No remaining positive subtotal for rule "${rule.id}"`;
         rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
@@ -576,7 +619,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
         skuAllocations: allocationRecord,
       });
     } else if (effect.type === 'FIXED_OFF_ORDER') {
-      const eligibleLines = workingLines.filter((line) => line.remainingSubtotal.gt(ZERO));
+      const eligibleLines = scopedLines.filter((line) => line.remainingSubtotal.gt(ZERO));
       if (eligibleLines.length === 0) {
         const detail = `No remaining positive subtotal for rule "${rule.id}"`;
         rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
@@ -618,7 +661,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       });
     } else if (effect.type === 'PERCENT_OFF_SKU') {
       const targetSkuSet = new Set(effect.targetSkus);
-      const eligibleLines = workingLines.filter(
+      const eligibleLines = scopedLines.filter(
         (line) => targetSkuSet.has(line.sku) && line.remainingSubtotal.gt(ZERO),
       );
       if (eligibleLines.length === 0) {
@@ -665,10 +708,10 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
         skuAllocations: allocationRecord,
       });
     } else if (effect.type === 'BOGO') {
-      const buyLine = lineBySku.get(effect.buySku);
-      const getLine = lineBySku.get(effect.getSku);
+      const buyLine = scopedLines.find((line) => line.sku === effect.buySku);
+      const getLine = scopedLines.find((line) => line.sku === effect.getSku);
       if (buyLine === undefined || getLine === undefined || getLine.remainingSubtotal.lte(ZERO)) {
-        const detail = `BOGO rule "${rule.id}" missing required buy/get SKU or remaining balance`;
+        const detail = `BOGO rule "${rule.id}" missing required buy/get SKU among its targeted items, or remaining balance`;
         rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
         auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
         continue;

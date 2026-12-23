@@ -7,7 +7,7 @@ A stateless, zero-I/O promotional stacking and rule-evaluation engine in TypeScr
 ### Zero-I/O Domain Layer (`src/domain/`)
 Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No `Date.now()`, no filesystem access, no network calls, and no environment variable reads.
 
-- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `ExclusivityGroup`, `PromoRule`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
+- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
 - **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic SKU ascending tie-breaking.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
@@ -15,6 +15,27 @@ Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are
   3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement. Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
   4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `BOGO`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO offer, priced net of any earlier discounts.
   5. `ZERO_FLOOR_CLAMP` — Non-negative line/shipping floor enforcement and final audit summary.
+
+### Targeting and excluding items
+Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, and/or `tags`, and matches an item that has any of the listed values (exact, case-sensitive). `excludes` always wins.
+
+```json
+{
+  "id": "SHOES-20",
+  "name": "20% off shoes, except clearance",
+  "priority": 10,
+  "stackable": true,
+  "appliesTo": { "categories": ["shoes"] },
+  "excludes": { "tags": ["clearance"] },
+  "effect": { "type": "PERCENT_OFF_ORDER", "percent": "20" }
+}
+```
+
+- Order discounts are calculated from, and spread over, the targeted items only.
+- `PERCENT_OFF_SKU` and `BOGO` still name their SKUs, and those SKUs must also be targeted. A BOGO needs both its buy and get items.
+- `FREE_SHIPPING` covers all shipping when the cart holds at least one targeted item.
+- `minSubtotal` is still checked against the whole cart.
+- A rule that targets nothing in the cart is rejected with `NO_ELIGIBLE_ITEMS`. A selector with no values is a validation error.
 
 ### Fastify REST API (`src/api/`)
 - `GET /health` — Service health probe.

@@ -7,6 +7,7 @@ export {
   type CartItem,
   type CurrencyCode,
   type ExclusivityGroup,
+  type ItemSelector,
   type LineItemAdjustment,
   type LineItemDiffDelta,
   type Money,
