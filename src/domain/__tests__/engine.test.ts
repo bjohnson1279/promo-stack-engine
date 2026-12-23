@@ -485,6 +485,105 @@ describe('BOGO unit consumption', () => {
   });
 });
 
+describe('item targeting and exclusions', () => {
+  const usd = (amount: string) => ({ amount, currency: 'USD' as const });
+  const cart: CartItem[] = [
+    { sku: 'BOOT', quantity: 1, unitPrice: usd('100.00'), category: 'shoes', tags: ['winter', 'sale'] },
+    { sku: 'GIFT', quantity: 1, unitPrice: usd('50.00'), category: 'gift-cards' },
+    { sku: 'PLAIN', quantity: 1, unitPrice: usd('10.00') },
+    { sku: 'SANDAL', quantity: 1, unitPrice: usd('40.00'), category: 'shoes', tags: ['summer'] },
+  ];
+  const tenPercent: PromoRule = {
+    id: 'R', name: 'R', priority: 1, stackable: true,
+    effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+  };
+  const run = (overrides: Partial<PromoRule>, items = cart) =>
+    calculate(makeBaseInput({ items, rules: [{ ...tenPercent, ...overrides }] }));
+  const discountedSkus = (result: ReturnType<typeof calculate>) =>
+    result.lineItems.filter((l) => l.totalDiscount.amount !== '0.00').map((l) => l.sku);
+
+  it.each<[string, Partial<PromoRule>, string[], string]>([
+    ['a category', { appliesTo: { categories: ['shoes'] } }, ['BOOT', 'SANDAL'], '14.00'],
+    ['a tag', { appliesTo: { tags: ['summer'] } }, ['SANDAL'], '4.00'],
+    ['a SKU', { appliesTo: { skus: ['PLAIN'] } }, ['PLAIN'], '1.00'],
+    ['any of several criteria', { appliesTo: { categories: ['gift-cards'], tags: ['winter'] } }, ['BOOT', 'GIFT'], '15.00'],
+    ['everything except a category', { excludes: { categories: ['gift-cards'] } }, ['BOOT', 'PLAIN', 'SANDAL'], '15.00'],
+    ['a category except a tag', { appliesTo: { categories: ['shoes'] }, excludes: { tags: ['sale'] } }, ['SANDAL'], '4.00'],
+  ])('discounts only %s', (_label, scope, skus, discount) => {
+    const result = run(scope);
+    expect(discountedSkus(result)).toEqual(skus);
+    expect(result.totalItemDiscount.amount).toBe(discount);
+  });
+
+  it('matches categories and tags exactly, including case', () => {
+    expect(run({ appliesTo: { categories: ['Shoes'], tags: ['Summer'] } }).appliedRuleIds).toEqual([]);
+  });
+
+  it('caps a fixed discount at the value of the targeted items', () => {
+    const result = run({
+      appliesTo: { tags: ['summer'] },
+      effect: { type: 'FIXED_OFF_ORDER', amount: usd('60.00') },
+    });
+    expect(discountedSkus(result)).toEqual(['SANDAL']);
+    expect(result.totalItemDiscount.amount).toBe('40.00');
+  });
+
+  it('removes excluded items from a SKU discount', () => {
+    const result = run({
+      excludes: { tags: ['sale'] },
+      effect: { type: 'PERCENT_OFF_SKU', targetSkus: ['BOOT', 'SANDAL'], percent: '50' },
+    });
+    expect(discountedSkus(result)).toEqual(['SANDAL']);
+  });
+
+  it.each([['buy', 'BOOT', 'PLAIN'], ['get', 'PLAIN', 'BOOT']])(
+    'does not apply BOGO when the %s item is excluded',
+    (_label, buySku, getSku) => {
+      const effect: PromoRule['effect'] = { type: 'BOGO', buySku, buyQuantity: 1, getSku, getQuantity: 1 };
+      expect(run({ effect }).appliedRuleIds).toEqual(['R']);
+      const excluded = run({ effect, excludes: { tags: ['sale'] } });
+      expect(excluded.rejectedPromos).toEqual([
+        expect.objectContaining({ ruleId: 'R', reason: 'NO_ELIGIBLE_ITEMS' }),
+      ]);
+    },
+  );
+
+  it('gives free shipping only when the cart holds a targeted item', () => {
+    const effect: PromoRule['effect'] = { type: 'FREE_SHIPPING' };
+    expect(run({ effect, appliesTo: { tags: ['summer'] } }).finalShipping.amount).toBe('0.00');
+
+    const missing = run({ effect, appliesTo: { tags: ['spring'] } });
+    expect(missing.finalShipping.amount).toBe('10.00');
+    expect(missing.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'R', reason: 'NO_ELIGIBLE_ITEMS' }),
+    ]);
+  });
+
+  it('checks minSubtotal against the whole cart, not just the targeted items', () => {
+    const result = run({ appliesTo: { tags: ['summer'] }, minSubtotal: usd('200.00') });
+    expect(result.appliedRuleIds).toEqual(['R']);
+  });
+
+  it('claims no exclusivity when no item is targeted', () => {
+    const result = calculate(makeBaseInput({
+      items: cart,
+      rules: [
+        { ...tenPercent, id: 'MISS', stackable: false, appliesTo: { categories: ['hats'] } },
+        { ...tenPercent, id: 'HIT', priority: 2 },
+      ],
+    }));
+    expect(result.appliedRuleIds).toEqual(['HIT']);
+  });
+
+  it.each<[string, Partial<PromoRule>]>([
+    ['an empty appliesTo', { appliesTo: {} }],
+    ['an excludes with only empty lists', { excludes: { skus: [], tags: [] } }],
+    ['a blank value', { appliesTo: { categories: [' '] } }],
+  ])('throws DomainValidationError for %s', (_label, scope) => {
+    expect(() => run(scope)).toThrow(DomainValidationError);
+  });
+});
+
 describe('diff()', () => {
   it('reports exact match when legacy and candidate rules produce identical outcomes', () => {
     const base = {

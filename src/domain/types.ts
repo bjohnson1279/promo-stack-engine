@@ -43,6 +43,13 @@ export type PromoEffect =
 
 export type ExclusivityGroup = string;
 
+/** Matches a cart item that has any of the listed SKUs, categories, or tags. Matching is exact. */
+export interface ItemSelector {
+  readonly skus?: readonly string[];
+  readonly categories?: readonly string[];
+  readonly tags?: readonly string[];
+}
+
 export interface PromoRule {
   readonly id: string;
   /** When set, the rule applies only if the evaluation input includes this code. */
@@ -55,6 +62,10 @@ export interface PromoRule {
   readonly minSubtotal?: Money;
   readonly exclusivityGroup?: ExclusivityGroup;
   readonly stackable: boolean;
+  /** Limits the rule to matching cart items. Omitted means every item. */
+  readonly appliesTo?: ItemSelector;
+  /** Keeps matching cart items out of the rule, even if appliesTo or the effect names them. */
+  readonly excludes?: ItemSelector;
   readonly effect: PromoEffect;
 }
 

@@ -59,6 +59,18 @@ export const PromoEffectSchema = z.discriminatedUnion('type', [
   }),
 ]);
 
+// Strict, so a misspelled field is an error instead of silently changing which items match
+export const ItemSelectorSchema = z
+  .strictObject({
+    skus: z.array(z.string().min(1)).optional(),
+    categories: z.array(z.string().min(1)).optional(),
+    tags: z.array(z.string().min(1)).optional(),
+  })
+  .refine(
+    ({ skus, categories, tags }) => [skus, categories, tags].some((list) => list?.length),
+    'Must list at least one SKU, category, or tag',
+  );
+
 export const PromoRuleSchema = z.object({
   id: z.string().min(1),
   code: z.string().min(1).optional(),
@@ -70,6 +82,8 @@ export const PromoRuleSchema = z.object({
   minSubtotal: MoneySchema.optional(),
   exclusivityGroup: z.string().min(1).optional(),
   stackable: z.boolean(),
+  appliesTo: ItemSelectorSchema.optional(),
+  excludes: ItemSelectorSchema.optional(),
   effect: PromoEffectSchema,
 });
 

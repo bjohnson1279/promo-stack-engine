@@ -136,6 +136,48 @@ describe('Fastify REST API routes', () => {
     expect(compared.addedRuleIds).toEqual(['VIP']);
   });
 
+  describe('item targeting', () => {
+    const payloadWith = (scope: object) => ({
+      market: 'US',
+      currency: 'USD',
+      asOf: '2026-06-15T12:00:00.000Z',
+      shippingCost: { amount: '0.00', currency: 'USD' },
+      items: [
+        { sku: 'BOOT', quantity: 1, unitPrice: { amount: '100.00', currency: 'USD' }, category: 'shoes' },
+        { sku: 'GIFT', quantity: 1, unitPrice: { amount: '50.00', currency: 'USD' }, tags: ['no-promo'] },
+      ],
+      rules: [
+        {
+          id: 'HALF',
+          name: 'half off',
+          priority: 1,
+          stackable: true,
+          effect: { type: 'PERCENT_OFF_ORDER', percent: '50' },
+          ...scope,
+        },
+      ],
+    });
+    const evaluate = (scope: object) =>
+      app.inject({ method: 'POST', url: '/v1/promotions/evaluate', payload: payloadWith(scope) });
+
+    it.each([
+      ['appliesTo', { appliesTo: { categories: ['shoes'] } }],
+      ['excludes', { excludes: { tags: ['no-promo'] } }],
+    ])('honors %s', async (_label, scope) => {
+      const res = await evaluate(scope);
+      expect(res.statusCode).toBe(200);
+      expect(res.json().totalItemDiscount.amount).toBe('50.00');
+    });
+
+    it.each([
+      ['an empty selector', { appliesTo: {} }],
+      ['an empty list', { excludes: { tags: [] } }],
+      ['a misspelled selector field', { appliesTo: { tags: ['x'], category: ['shoes'] } }],
+    ])('returns 400 for %s', async (_label, scope) => {
+      expect((await evaluate(scope)).statusCode).toBe(400);
+    });
+  });
+
   it('POST /v1/promotions/diff returns shadow-validation diff result', async () => {
     const res = await app.inject({
       method: 'POST',
