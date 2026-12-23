@@ -4,11 +4,25 @@ A stateless, zero-I/O promotional stacking and rule-evaluation engine in TypeScr
 
 ## Architecture
 
-### Zero-I/O Domain Layer (`src/domain/`)
-Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No `Date.now()`, no filesystem access, no network calls, and no environment variable reads.
+```mermaid
+flowchart LR
+  Client["HTTP Client / Shadow Caller"]
+  API["Fastify + Zod API Layer\n(src/api/)\n• Schema validation\n• OpenAPI 3.1 (/docs)\n• RFC 7807 errors"]
+  Core["Zero-I/O Domain Core\n(src/domain/)\n1. Market & schedule filter\n2. Priority/ID sort\n3. Mutual exclusion\n4. Largest-remainder proration\n5. Zero-floor clamp & audit"]
+  Output["Deterministic Output\n• SHA-256 evaluationId\n• Exact penny line totals\n• Rejected promos & auditTrail"]
+
+  Client -->|JSON Request| API
+  API -->|Validated Input| Core
+  Core -->|PromoEvaluationResult / PromoDiffResult| API
+  API -->|200 JSON / 4xx problem+json| Client
+  Core -.-> Output
+```
+
+### Zero-I/O Domain Boundary (`src/domain/`)
+Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No HTTP, database, filesystem (`fs`), environment reads, or wall-clock (`Date.now()`) calls exist in domain logic — evaluation time is passed explicitly via `asOf`.
 
 - **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
-- **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic SKU ascending tie-breaking.
+- **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic ASCII SKU ascending tie-breaking.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
@@ -39,12 +53,119 @@ Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, an
 
 ### Fastify REST API (`src/api/`)
 - `GET /health` — Service health probe.
-- `GET /docs` & `GET /docs/json` — Swagger UI and OpenAPI 3.1.0 specification generated from Zod schemas.
+- `GET /docs` & `GET /docs/json` — Swagger UI and OpenAPI 3.1.0 specification generated directly from Zod schemas.
 - `POST /v1/promotions/evaluate` — Deterministic promotional stacking evaluation.
 - `POST /v1/promotions/diff` — Shadow-validation comparison of legacy vs. candidate rule sets.
 - All 4xx/5xx responses return RFC 7807 `application/problem+json` payloads.
 
+## Sample Payloads
+
+### Evaluate Request (`POST /v1/promotions/evaluate`)
+
+```json
+{
+  "market": "US",
+  "currency": "USD",
+  "asOf": "2026-06-15T12:00:00.000Z",
+  "shippingCost": { "amount": "10.00", "currency": "USD" },
+  "items": [
+    { "sku": "SKU-A", "quantity": 1, "unitPrice": { "amount": "10.00", "currency": "USD" } },
+    { "sku": "SKU-B", "quantity": 1, "unitPrice": { "amount": "10.00", "currency": "USD" } },
+    { "sku": "SKU-C", "quantity": 1, "unitPrice": { "amount": "10.00", "currency": "USD" } }
+  ],
+  "rules": [
+    {
+      "id": "FIXED-10",
+      "name": "$10 off order",
+      "priority": 10,
+      "stackable": true,
+      "effect": {
+        "type": "FIXED_OFF_ORDER",
+        "amount": { "amount": "10.00", "currency": "USD" }
+      }
+    }
+  ]
+}
+```
+
+### Evaluate Response (`200 OK`)
+
+```json
+{
+  "evaluationId": "8f3c...a91d",
+  "market": "US",
+  "currency": "USD",
+  "asOf": "2026-06-15T12:00:00.000Z",
+  "originalSubtotal": { "amount": "30.00", "currency": "USD" },
+  "totalItemDiscount": { "amount": "10.00", "currency": "USD" },
+  "shippingCost": { "amount": "10.00", "currency": "USD" },
+  "shippingDiscount": { "amount": "0.00", "currency": "USD" },
+  "totalDiscount": { "amount": "10.00", "currency": "USD" },
+  "finalSubtotal": { "amount": "20.00", "currency": "USD" },
+  "finalShipping": { "amount": "10.00", "currency": "USD" },
+  "grandTotal": { "amount": "30.00", "currency": "USD" },
+  "lineItems": [
+    {
+      "sku": "SKU-A",
+      "quantity": 1,
+      "originalSubtotal": { "amount": "10.00", "currency": "USD" },
+      "totalDiscount": { "amount": "3.34", "currency": "USD" },
+      "finalSubtotal": { "amount": "6.66", "currency": "USD" },
+      "appliedRuleIds": ["FIXED-10"]
+    },
+    {
+      "sku": "SKU-B",
+      "quantity": 1,
+      "originalSubtotal": { "amount": "10.00", "currency": "USD" },
+      "totalDiscount": { "amount": "3.33", "currency": "USD" },
+      "finalSubtotal": { "amount": "6.67", "currency": "USD" },
+      "appliedRuleIds": ["FIXED-10"]
+    },
+    {
+      "sku": "SKU-C",
+      "quantity": 1,
+      "originalSubtotal": { "amount": "10.00", "currency": "USD" },
+      "totalDiscount": { "amount": "3.33", "currency": "USD" },
+      "finalSubtotal": { "amount": "6.67", "currency": "USD" },
+      "appliedRuleIds": ["FIXED-10"]
+    }
+  ],
+  "appliedRuleIds": ["FIXED-10"],
+  "rejectedPromos": [],
+  "auditTrail": [
+    {
+      "stage": "PRORATION_APPLY",
+      "ruleId": "FIXED-10",
+      "action": "APPLY",
+      "detail": "Applied fixed 10.00 USD off order",
+      "discountAmount": { "amount": "10.00", "currency": "USD" }
+    }
+  ]
+}
+```
+
+### RFC 7807 Error Response (`422 Unprocessable Entity`, `application/problem+json`)
+
+```json
+{
+  "type": "https://promo-stack-engine.dev/problems/domain-validation-error",
+  "title": "Unprocessable Entity",
+  "status": 422,
+  "detail": "Cart item \"SKU-A\" currency (EUR) must match cart currency (USD)",
+  "instance": "/v1/promotions/evaluate",
+  "errors": [
+    {
+      "field": "domain",
+      "message": "Cart item \"SKU-A\" currency (EUR) must match cart currency (USD)",
+      "code": "DOMAIN_VALIDATION_ERROR"
+    }
+  ]
+}
+```
+
 ## Quick Start
+
+### Local Development
 
 ```bash
 npm install
@@ -56,7 +177,7 @@ npm start
 
 Server defaults to `HOST=0.0.0.0` and `PORT=3000`. OpenAPI UI is available at `http://localhost:3000/docs`.
 
-## Docker
+### Docker
 
 ```bash
 # Build production image
@@ -71,5 +192,5 @@ docker compose --profile test run --rm test
 
 ## CI & Security Automation
 - **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 22 for pushes and PRs to `main`.
-- **Dependabot Alerts & Auto-Merge** (`.github/dependabot.yml` + `.github/workflows/dependabot-auto-merge.yml`): Weekly grouped minor/patch updates for `npm` and `github-actions`, plus Dependabot security alert PRs. Automatically verifies (`typecheck`, `test`, `build`), approves, and enables squash auto-merge once all checks pass (non-security major updates are never auto-merged).
+- **Dependabot Alerts & Auto-Merge** (`.github/dependabot.yml` + `.github/workflows/dependabot-auto-merge.yml`): Weekly grouped minor/patch updates for `npm` (including a coordinated `zod-ecosystem` group) and `github-actions`, plus Dependabot security alert PRs. Automatically verifies (`typecheck`, `test`, `build`), approves, and enables squash auto-merge once all checks pass (non-security major updates are never auto-merged).
 - **Default-Branch PR Sync** (`.github/workflows/dependabot-update-prs.yml`): Automatically comments `@dependabot rebase` on open Dependabot PRs targeting `main` whenever `main` is updated.

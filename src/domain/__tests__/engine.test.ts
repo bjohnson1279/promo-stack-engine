@@ -277,6 +277,205 @@ describe('calculate()', () => {
       ),
     ).toThrow(DomainValidationError);
   });
+
+  it('applies percentage vs. fixed-amount promos sequentially according to priority order', () => {
+    const items: CartItem[] = [
+      { sku: 'SKU-A', quantity: 1, unitPrice: { amount: '100.00', currency: 'USD' } },
+    ];
+
+    // Percent (10%) first -> $90.00, then Fixed ($10) -> $80.00
+    const percentFirst = calculate(
+      makeBaseInput({
+        items,
+        shippingCost: { amount: '0.00', currency: 'USD' },
+        rules: [
+          {
+            id: 'PCT-10',
+            name: '10% off',
+            priority: 1,
+            stackable: true,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+          },
+          {
+            id: 'FIX-10',
+            name: '$10 off',
+            priority: 2,
+            stackable: true,
+            effect: { type: 'FIXED_OFF_ORDER', amount: { amount: '10.00', currency: 'USD' } },
+          },
+        ],
+      }),
+    );
+
+    // Fixed ($10) first -> $90.00, then Percent (10% of $90 = $9) -> $81.00
+    const fixedFirst = calculate(
+      makeBaseInput({
+        items,
+        shippingCost: { amount: '0.00', currency: 'USD' },
+        rules: [
+          {
+            id: 'FIX-10',
+            name: '$10 off',
+            priority: 1,
+            stackable: true,
+            effect: { type: 'FIXED_OFF_ORDER', amount: { amount: '10.00', currency: 'USD' } },
+          },
+          {
+            id: 'PCT-10',
+            name: '10% off',
+            priority: 2,
+            stackable: true,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+          },
+        ],
+      }),
+    );
+
+    expect(percentFirst.appliedRuleIds).toEqual(['PCT-10', 'FIX-10']);
+    expect(percentFirst.totalItemDiscount.amount).toBe('20.00');
+    expect(percentFirst.grandTotal.amount).toBe('80.00');
+
+    expect(fixedFirst.appliedRuleIds).toEqual(['FIX-10', 'PCT-10']);
+    expect(fixedFirst.totalItemDiscount.amount).toBe('19.00');
+    expect(fixedFirst.grandTotal.amount).toBe('81.00');
+  });
+
+  it('enforces minimum-spend gates on exact subtotal boundaries', () => {
+    const rule: PromoRule = {
+      id: 'MIN-50',
+      name: '$5 off orders $50+',
+      priority: 10,
+      minSubtotal: { amount: '50.00', currency: 'USD' },
+      stackable: true,
+      effect: { type: 'FIXED_OFF_ORDER', amount: { amount: '5.00', currency: 'USD' } },
+    };
+
+    const belowThreshold = calculate(
+      makeBaseInput({
+        items: [{ sku: 'SKU-A', quantity: 1, unitPrice: { amount: '49.99', currency: 'USD' } }],
+        rules: [rule],
+      }),
+    );
+    expect(belowThreshold.appliedRuleIds).toEqual([]);
+    expect(belowThreshold.totalItemDiscount.amount).toBe('0.00');
+    expect(belowThreshold.rejectedPromos).toContainEqual(
+      expect.objectContaining({ ruleId: 'MIN-50', reason: 'MIN_SUBTOTAL_NOT_MET' }),
+    );
+
+    const exactThreshold = calculate(
+      makeBaseInput({
+        items: [{ sku: 'SKU-A', quantity: 1, unitPrice: { amount: '50.00', currency: 'USD' } }],
+        rules: [rule],
+      }),
+    );
+    expect(exactThreshold.appliedRuleIds).toEqual(['MIN-50']);
+    expect(exactThreshold.totalItemDiscount.amount).toBe('5.00');
+    expect(exactThreshold.finalSubtotal.amount).toBe('45.00');
+  });
+
+  it('gives higher-priority non-stackable promos strict precedence with ID tie-breaking', () => {
+    const result = calculate(
+      makeBaseInput({
+        rules: [
+          {
+            id: 'NON-STACK-B',
+            name: 'Non-stackable tie-break loser',
+            priority: 5,
+            stackable: false,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '50' },
+          },
+          {
+            id: 'NON-STACK-A',
+            name: 'Non-stackable tie-break winner',
+            priority: 5,
+            stackable: false,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '20' },
+          },
+          {
+            id: 'STACK-LATER',
+            name: 'Stackable blocked by non-stackable winner',
+            priority: 10,
+            stackable: true,
+            effect: { type: 'FREE_SHIPPING' },
+          },
+        ],
+      }),
+    );
+
+    expect(result.appliedRuleIds).toEqual(['NON-STACK-A']);
+    expect(result.totalItemDiscount.amount).toBe('6.00');
+    expect(result.shippingDiscount.amount).toBe('0.00');
+    expect(result.rejectedPromos).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          ruleId: 'NON-STACK-B',
+          reason: 'EXCLUSIVITY_CONFLICT',
+          conflictingRuleId: 'NON-STACK-A',
+        }),
+        expect.objectContaining({
+          ruleId: 'STACK-LATER',
+          reason: 'EXCLUSIVITY_CONFLICT',
+          conflictingRuleId: 'NON-STACK-A',
+        }),
+      ]),
+    );
+  });
+
+  it('maintains exact penny rounding consistency across stacked uneven-price golden fixture', () => {
+    const result = calculate(
+      makeBaseInput({
+        shippingCost: { amount: '7.95', currency: 'USD' },
+        items: [
+          { sku: 'SKU-1', quantity: 3, unitPrice: { amount: '19.99', currency: 'USD' } }, // 59.97
+          { sku: 'SKU-2', quantity: 1, unitPrice: { amount: '33.33', currency: 'USD' } }, // 33.33
+          { sku: 'SKU-3', quantity: 2, unitPrice: { amount: '7.17', currency: 'USD' } },  // 14.34
+        ],
+        rules: [
+          {
+            id: 'SKU-7.5',
+            name: '7.5% off SKU-1 and SKU-3',
+            priority: 1,
+            stackable: true,
+            effect: { type: 'PERCENT_OFF_SKU', targetSkus: ['SKU-1', 'SKU-3'], percent: '7.5' },
+          },
+          {
+            id: 'ORDER-15',
+            name: '15% off order',
+            priority: 2,
+            stackable: true,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '15' },
+          },
+          {
+            id: 'FIX-5',
+            name: '$5 off order',
+            priority: 3,
+            stackable: true,
+            effect: { type: 'FIXED_OFF_ORDER', amount: { amount: '5.00', currency: 'USD' } },
+          },
+        ],
+      }),
+    );
+
+    const sumOriginal = result.lineItems.reduce(
+      (acc, l) => acc.plus(l.originalSubtotal.amount),
+      new Decimal(0),
+    );
+    const sumDiscount = result.lineItems.reduce(
+      (acc, l) => acc.plus(l.totalDiscount.amount),
+      new Decimal(0),
+    );
+    const sumFinal = result.lineItems.reduce(
+      (acc, l) => acc.plus(l.finalSubtotal.amount),
+      new Decimal(0),
+    );
+
+    expect(result.originalSubtotal.amount).toBe('107.64');
+    expect(sumOriginal.toFixed(2)).toBe(result.originalSubtotal.amount);
+    expect(sumDiscount.toFixed(2)).toBe(result.totalItemDiscount.amount);
+    expect(sumFinal.toFixed(2)).toBe(result.finalSubtotal.amount);
+    expect(sumOriginal.minus(sumDiscount).toFixed(2)).toBe(result.finalSubtotal.amount);
+    expect(sumFinal.plus(result.finalShipping.amount).toFixed(2)).toBe(result.grandTotal.amount);
+  });
 });
 
 describe('coupon codes', () => {

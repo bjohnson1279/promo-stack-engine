@@ -29,10 +29,22 @@ describe('Fastify REST API routes', () => {
     });
   });
 
-  it('serves Swagger UI at /docs and OpenAPI 3.1 JSON at /docs/json', async () => {
+  it('serves Swagger UI at /docs and OpenAPI 3.1 JSON with Zod-derived schemas at /docs/json', async () => {
+    const docsRes = await app.inject({
+      method: 'GET',
+      url: '/docs',
+    });
+    expect([200, 302]).toContain(docsRes.statusCode);
+
+    const uiUrl =
+      docsRes.statusCode === 302 && typeof docsRes.headers.location === 'string'
+        ? docsRes.headers.location.startsWith('/')
+          ? docsRes.headers.location
+          : `/docs/${docsRes.headers.location.replace(/^\.\//, '')}`
+        : '/docs/';
     const uiRes = await app.inject({
       method: 'GET',
-      url: '/docs/static/index.html',
+      url: uiUrl,
     });
     expect([200, 302]).toContain(uiRes.statusCode);
 
@@ -44,13 +56,34 @@ describe('Fastify REST API routes', () => {
     const spec = specRes.json() as {
       openapi: string;
       info: { title: string };
-      paths: Record<string, unknown>;
+      paths: Record<
+        string,
+        {
+          post?: {
+            requestBody?: { content?: { 'application/json'?: { schema?: { properties?: Record<string, unknown> } } } };
+            responses?: Record<string, unknown>;
+          };
+        }
+      >;
     };
     expect(spec.openapi).toBe('3.1.0');
     expect(spec.info.title).toBe('Promo Stack Engine API');
     expect(spec.paths).toHaveProperty('/health');
     expect(spec.paths).toHaveProperty('/v1/promotions/evaluate');
     expect(spec.paths).toHaveProperty('/v1/promotions/diff');
+
+    const evalOp = spec.paths['/v1/promotions/evaluate']?.post;
+    expect(evalOp?.requestBody?.content?.['application/json']?.schema?.properties).toMatchObject({
+      market: expect.any(Object),
+      currency: expect.any(Object),
+      asOf: expect.any(Object),
+      items: expect.any(Object),
+      shippingCost: expect.any(Object),
+      rules: expect.any(Object),
+    });
+    expect(evalOp?.responses).toHaveProperty('200');
+    expect(evalOp?.responses).toHaveProperty('400');
+    expect(evalOp?.responses).toHaveProperty('422');
   });
 
   it('POST /v1/promotions/evaluate returns deterministic PromoEvaluationResult', async () => {
