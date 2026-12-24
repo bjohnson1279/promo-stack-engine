@@ -354,6 +354,9 @@ describe('Fastify REST API routes', () => {
       const res = await post('evaluate', { rules: [rule(tote)] });
       expect(res.statusCode).toBe(200);
       expect(res.json().earnedGifts).toEqual([{ ruleId: 'GIFT', sku: 'TOTE', quantity: 1 }]);
+      expect(res.json().ruleDiscounts).toEqual([
+        { ruleId: 'GIFT', discount: usd('0.00'), giftValue: usd('25.00') },
+      ]);
     });
 
     it('returns gift changes from diff', async () => {

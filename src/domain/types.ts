@@ -216,6 +216,15 @@ export interface EarnedGift {
   readonly quantity: number;
 }
 
+/** What one applied rule gave the shopper. */
+export interface RuleDiscount {
+  readonly ruleId: string;
+  /** Money off items and shipping. These add up to the result's totalDiscount. */
+  readonly discount: Money;
+  /** For a gift with a stated value: that value times the quantity. It is not part of any total. */
+  readonly giftValue?: Money;
+}
+
 /**
  * How to choose between rules that cannot all apply together.
  * PRIORITY: the first in priority order wins. BEST_DEAL: the combination with
@@ -251,6 +260,8 @@ export interface PromoEvaluationResult {
   readonly finalShipping: Money;
   readonly grandTotal: Money;
   readonly lineItems: readonly LineItemAdjustment[];
+  /** One entry per applied rule, in the order the rules applied. */
+  readonly ruleDiscounts: readonly RuleDiscount[];
   /** One entry per applied gift rule, in the order the rules applied. */
   readonly earnedGifts: readonly EarnedGift[];
   readonly appliedRuleIds: readonly string[];
