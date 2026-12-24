@@ -111,6 +111,13 @@ export interface LineItemAdjustment {
   readonly appliedRuleIds: readonly string[];
 }
 
+/**
+ * How to choose between rules that cannot all apply together.
+ * PRIORITY: the first in priority order wins. BEST_DEAL: the combination with
+ * the largest total discount wins, and ties fall back to PRIORITY.
+ */
+export type PromoSelection = 'PRIORITY' | 'BEST_DEAL';
+
 export interface PromoEvaluationInput {
   readonly market: string;
   readonly currency: CurrencyCode;
@@ -119,6 +126,8 @@ export interface PromoEvaluationInput {
   readonly shippingCost: Money;
   /** Coupon codes the shopper entered. Matching ignores case and surrounding whitespace. */
   readonly codes?: readonly string[];
+  /** Defaults to PRIORITY. */
+  readonly selection?: PromoSelection;
   readonly rules: readonly PromoRule[];
 }
 

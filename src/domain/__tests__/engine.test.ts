@@ -783,6 +783,153 @@ describe('item targeting and exclusions', () => {
   });
 });
 
+describe('best-deal selection', () => {
+  const usd = (amount: string) => ({ amount, currency: 'USD' as const });
+  const percentOff = (id: string, priority: number, percent: string, extra: Partial<PromoRule> = {}): PromoRule => ({
+    id,
+    name: id,
+    priority,
+    stackable: true,
+    effect: { type: 'PERCENT_OFF_ORDER', percent },
+    ...extra,
+  });
+  const bogo = (id: string, priority: number, buySku: string, getSku: string): PromoRule => ({
+    id,
+    name: id,
+    priority,
+    stackable: true,
+    effect: { type: 'BOGO', buySku, buyQuantity: 1, getSku, getQuantity: 1 },
+  });
+  const bestDeal = (rules: PromoRule[], overrides: Partial<PromoEvaluationInput> = {}) =>
+    calculate(makeBaseInput({ selection: 'BEST_DEAL', rules, ...overrides }));
+
+  it('picks 40% off over a higher-priority 5% off in the same group, only when asked', () => {
+    const rules = [
+      percentOff('FIVE', 1, '5', { exclusivityGroup: 'G' }),
+      percentOff('FORTY', 2, '40', { exclusivityGroup: 'G' }),
+    ];
+    expect(calculate(makeBaseInput({ rules })).appliedRuleIds).toEqual(['FIVE']);
+
+    const result = bestDeal(rules);
+    expect(result.appliedRuleIds).toEqual(['FORTY']);
+    expect(result.totalDiscount.amount).toBe('12.00');
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({
+        ruleId: 'FIVE', reason: 'EXCLUSIVITY_CONFLICT', conflictingRuleId: 'FORTY',
+      }),
+    ]);
+    expect(result.auditTrail).toContainEqual(
+      expect.objectContaining({ stage: 'MUTUAL_EXCLUSION', action: 'SELECT' }),
+    );
+  });
+
+  it('weighs a non-stackable rule against everything it would block', () => {
+    const solo = percentOff('SOLO', 1, '30', { stackable: false });
+    const stack = [percentOff('A', 2, '20'), percentOff('B', 3, '20')]; // 36% together
+
+    expect(bestDeal([solo, ...stack]).appliedRuleIds).toEqual(['A', 'B']);
+    expect(bestDeal([solo, stack[0]!]).appliedRuleIds).toEqual(['SOLO']);
+  });
+
+  it('counts shipping savings', () => {
+    const shipping: PromoRule = {
+      id: 'SHIP', name: 'Free shipping', priority: 2, stackable: true, exclusivityGroup: 'G',
+      effect: { type: 'FREE_SHIPPING' },
+    };
+    const result = bestDeal([percentOff('TEN', 1, '10', { exclusivityGroup: 'G' }), shipping]);
+    expect(result.appliedRuleIds).toEqual(['SHIP']);
+  });
+
+  it('gives units to the better of two BOGO offers', () => {
+    const items: CartItem[] = [
+      { sku: 'BUY', quantity: 1, unitPrice: usd('20.00') },
+      { sku: 'CHEAP', quantity: 1, unitPrice: usd('5.00') },
+      { sku: 'DEAR', quantity: 1, unitPrice: usd('50.00') },
+    ];
+    const result = bestDeal([bogo('LOW', 1, 'BUY', 'CHEAP'), bogo('HIGH', 2, 'BUY', 'DEAR')], { items });
+    expect(result.appliedRuleIds).toEqual(['HIGH']);
+    expect(result.rejectedPromos[0]).toMatchObject({ ruleId: 'LOW', conflictingRuleId: 'HIGH' });
+  });
+
+  it('keeps the priority outcome on a tie', () => {
+    const rules = [
+      percentOff('FIRST', 1, '10', { exclusivityGroup: 'G' }),
+      percentOff('SECOND', 2, '10', { exclusivityGroup: 'G' }),
+    ];
+    const { evaluationId: _a, ...best } = bestDeal(rules);
+    const { evaluationId: _b, ...priority } = calculate(makeBaseInput({ rules }));
+    expect(best).toEqual(priority);
+  });
+
+  it('keeps the specific reason for a rule that never had a discount to give', () => {
+    const result = bestDeal([
+      percentOff('MISS', 1, '90', { appliesTo: { skus: ['NOT-IN-CART'] }, exclusivityGroup: 'G' }),
+      percentOff('FIVE', 2, '5', { exclusivityGroup: 'G' }),
+      percentOff('FORTY', 3, '40', { exclusivityGroup: 'G' }),
+    ]);
+    expect(result.appliedRuleIds).toEqual(['FORTY']);
+    expect(result.rejectedPromos).toContainEqual(
+      expect.objectContaining({ ruleId: 'MISS', reason: 'NO_ELIGIBLE_ITEMS' }),
+    );
+  });
+
+  it('changes evaluationId only for BEST_DEAL', () => {
+    const id = (selection?: PromoEvaluationInput['selection']) =>
+      calculate(makeBaseInput(selection === undefined ? {} : { selection })).evaluationId;
+    expect(id('PRIORITY')).toBe(id());
+    expect(id('BEST_DEAL')).not.toBe(id());
+  });
+
+  it('refuses to compare an unbounded number of combinations', () => {
+    const rules = Array.from({ length: 18 }, (_, i) =>
+      percentOff(`R${i}`, i, '5', { exclusivityGroup: `G${i % 9}` }),
+    ); // 2^9 combinations
+    expect(() => bestDeal(rules)).toThrow(DomainValidationError);
+    expect(() => calculate(makeBaseInput({ rules }))).not.toThrow();
+  });
+
+  it('matches a brute-force search over every subset of rules', () => {
+    let seed = 7;
+    const random = (n: number) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return (seed >> 8) % n;
+    };
+    const sku = () => `S${random(3)}`;
+
+    for (let round = 0; round < 200; round += 1) {
+      const items: CartItem[] = [0, 1, 2].map((i) => ({
+        sku: `S${i}`, quantity: 1 + random(4), unitPrice: usd((random(5000) / 100).toFixed(2)),
+      }));
+      const rules = Array.from({ length: 5 }, (_, i): PromoRule => {
+        const effects: PromoRule['effect'][] = [
+          { type: 'PERCENT_OFF_ORDER', percent: String(random(60)), maxDiscount: usd('15.00') },
+          { type: 'FIXED_OFF_ORDER', amount: usd(String(random(40))) },
+          { type: 'PERCENT_OFF_SKU', targetSkus: [sku()], percent: String(random(101)) },
+          { type: 'FREE_SHIPPING' },
+          { type: 'BOGO', buySku: sku(), buyQuantity: 1 + random(2), getSku: sku(), getQuantity: 1 },
+          { type: 'BOGO', buySku: sku(), buyQuantity: 1, getSku: sku(), getQuantity: 1, discountPercent: '50' },
+        ];
+        return {
+          id: `R${i}`,
+          name: `R${i}`,
+          priority: random(4),
+          stackable: random(5) !== 0,
+          ...(random(2) === 0 ? { exclusivityGroup: `G${random(2)}` } : {}),
+          effect: effects[random(effects.length)]!,
+        };
+      });
+
+      let largest = 0;
+      for (let mask = 0; mask < 1 << rules.length; mask += 1) {
+        const subset = rules.filter((_, i) => (mask >> i) & 1);
+        const total = Number(calculate(makeBaseInput({ items, rules: subset })).totalDiscount.amount);
+        largest = Math.max(largest, total);
+      }
+      expect(Number(bestDeal(rules, { items }).totalDiscount.amount), `round ${round}`).toBe(largest);
+    }
+  });
+});
+
 describe('diff()', () => {
   it('reports exact match when legacy and candidate rules produce identical outcomes', () => {
     const base = {

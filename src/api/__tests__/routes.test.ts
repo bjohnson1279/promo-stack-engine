@@ -169,6 +169,34 @@ describe('Fastify REST API routes', () => {
     expect(compared.addedRuleIds).toEqual(['VIP']);
   });
 
+  it('accepts a selection mode on evaluate and diff, and rejects an unknown one', async () => {
+    const rule = (id: string, priority: number, percent: string) => ({
+      id, name: id, priority, stackable: true, exclusivityGroup: 'G',
+      effect: { type: 'PERCENT_OFF_ORDER', percent },
+    });
+    const rules = [rule('FIVE', 1, '5'), rule('FORTY', 2, '40')];
+    const cart = {
+      market: 'US',
+      currency: 'USD',
+      asOf: '2026-06-15T12:00:00.000Z',
+      shippingCost: { amount: '0.00', currency: 'USD' },
+      items: [{ sku: 'ITEM-1', quantity: 1, unitPrice: { amount: '100.00', currency: 'USD' } }],
+    };
+    const post = (url: string, payload: object) => app.inject({ method: 'POST', url, payload });
+
+    const best = await post('/v1/promotions/evaluate', { ...cart, selection: 'BEST_DEAL', rules });
+    expect(best.statusCode).toBe(200);
+    expect(best.json().grandTotal.amount).toBe('60.00');
+
+    const compared = await post('/v1/promotions/diff', {
+      ...cart, selection: 'BEST_DEAL', legacyRules: [rules[0]], candidateRules: rules,
+    });
+    expect(compared.json().addedRuleIds).toEqual(['FORTY']);
+
+    const unknown = await post('/v1/promotions/evaluate', { ...cart, selection: 'CHEAPEST', rules });
+    expect(unknown.statusCode).toBe(400);
+  });
+
   describe('item targeting', () => {
     const payloadWith = (scope: object) => ({
       market: 'US',
