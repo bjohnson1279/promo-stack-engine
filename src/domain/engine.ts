@@ -15,6 +15,7 @@ import {
   type PromoEvaluationResult,
   type PromoRule,
   type PromoSelection,
+  type QuantityTier,
   type RejectedPromo,
 } from './types.js';
 
@@ -166,6 +167,48 @@ function isInScope(line: WorkingLineItem, rule: PromoRule): boolean {
   );
 }
 
+function validateTierOrder(thresholds: readonly Decimal[], fieldName: string): void {
+  if (thresholds.length === 0) {
+    throw new DomainValidationError(`${fieldName} must list at least one tier`);
+  }
+  if (thresholds.some((threshold, i) => i > 0 && threshold.lte(thresholds[i - 1]!))) {
+    throw new DomainValidationError(`${fieldName} must be in ascending threshold order, without duplicates`);
+  }
+}
+
+function validateQuantityTier(tier: QuantityTier, fieldName: string): void {
+  if (!Number.isInteger(tier.minQuantity) || tier.minQuantity <= 0) {
+    throw new DomainValidationError(`${fieldName}.minQuantity must be a positive integer`);
+  }
+  if ((tier.percent === undefined) === (tier.unitPrice === undefined)) {
+    throw new DomainValidationError(`${fieldName} must set either percent or unitPrice`);
+  }
+  if (tier.percent !== undefined) {
+    parsePercentage(tier.percent, `${fieldName}.percent`);
+  } else {
+    parseNonNegativeDecimal(tier.unitPrice.amount, `${fieldName}.unitPrice.amount`);
+  }
+}
+
+/** What a quantity tier takes off a line, given the discounts already applied to it. */
+function quantityTierDiscount(line: WorkingLineItem, tier: QuantityTier): Decimal {
+  if (tier.percent !== undefined) {
+    return line.remainingSubtotal
+      .mul(tier.percent)
+      .div(HUNDRED)
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  }
+  // Lowers what is left in the ratio of tier price to list price, so a stacked
+  // discount is worth the same whether it runs before or after this one
+  const tierSubtotal = new Decimal(tier.unitPrice.amount).mul(line.quantity);
+  return line.remainingSubtotal.minus(
+    line.remainingSubtotal
+      .mul(tierSubtotal)
+      .div(line.originalSubtotal)
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP),
+  );
+}
+
 function consumeBogoUnits(line: WorkingLineItem, units: number): void {
   const unitsLeft = line.bogoUnitsLeft - units;
   line.bogoUnitsLeftValue = line.bogoUnitsLeftValue.mul(unitsLeft).div(line.bogoUnitsLeft);
@@ -305,6 +348,21 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
           parsePercentage(rule.effect.discountPercent, `rules[${rule.id}].effect.discountPercent`);
         }
         break;
+      case 'TIERED_SPEND': {
+        const field = `rules[${rule.id}].effect.tiers`;
+        const thresholds = rule.effect.tiers.map((tier, i) => {
+          parsePercentage(tier.percent, `${field}[${i}].percent`);
+          return parseNonNegativeDecimal(tier.minSubtotal.amount, `${field}[${i}].minSubtotal.amount`);
+        });
+        validateTierOrder(thresholds, field);
+        break;
+      }
+      case 'TIERED_QUANTITY': {
+        const field = `rules[${rule.id}].effect.tiers`;
+        rule.effect.tiers.forEach((tier, i) => validateQuantityTier(tier, `${field}[${i}]`));
+        validateTierOrder(rule.effect.tiers.map((tier) => new Decimal(tier.minQuantity)), field);
+        break;
+      }
       case 'FREE_SHIPPING':
         break;
     }
@@ -335,6 +393,14 @@ function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): s
         return `effect amount currency ${rule.effect.amount.currency} does not match cart currency ${cartCurrency}`;
       }
       return null;
+    case 'TIERED_SPEND':
+    case 'TIERED_QUANTITY': {
+      const prices = rule.effect.tiers.map((tier) => ('minSubtotal' in tier ? tier.minSubtotal : tier.unitPrice));
+      const mismatch = prices.find((price) => price !== undefined && price.currency !== cartCurrency);
+      return mismatch !== undefined
+        ? `tier currency ${mismatch.currency} does not match cart currency ${cartCurrency}`
+        : null;
+    }
     case 'BOGO':
     case 'FREE_SHIPPING':
       return null;
@@ -499,7 +565,28 @@ function applyRules(
       continue;
     }
 
-    if (effect.type === 'PERCENT_OFF_ORDER') {
+    if (effect.type === 'PERCENT_OFF_ORDER' || effect.type === 'TIERED_SPEND') {
+      let percent: string;
+      let maxDiscount: Money | undefined;
+      let label: string;
+      if (effect.type === 'TIERED_SPEND') {
+        // Original prices, so an earlier discount never drops the shopper to a lower tier
+        const spend = scopedLines.reduce((sum, line) => sum.plus(line.originalSubtotal), ZERO);
+        const tier = effect.tiers.filter(({ minSubtotal }) => spend.gte(minSubtotal.amount)).at(-1);
+        if (tier === undefined) {
+          const detail = `Spend of ${spend.toFixed(2)} ${currency} is below the first tier of rule "${rule.id}" (${new Decimal(effect.tiers[0]!.minSubtotal.amount).toFixed(2)})`;
+          rejectedPromos.push({ ruleId: rule.id, reason: 'TIER_NOT_REACHED', detail });
+          auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+          continue;
+        }
+        percent = tier.percent;
+        label = `${percent}% off for spending ${new Decimal(tier.minSubtotal.amount).toFixed(2)} or more`;
+      } else {
+        percent = effect.percent;
+        maxDiscount = effect.maxDiscount;
+        label = `${percent}% off order`;
+      }
+
       const eligibleLines = scopedLines.filter((line) => line.remainingSubtotal.gt(ZERO));
       if (eligibleLines.length === 0) {
         const detail = `No remaining positive subtotal for rule "${rule.id}"`;
@@ -513,12 +600,12 @@ function applyRules(
         ZERO,
       );
       let rawDiscount = remainingCartSubtotal
-        .mul(new Decimal(effect.percent))
+        .mul(new Decimal(percent))
         .div(HUNDRED)
         .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
-      if (effect.maxDiscount !== undefined) {
-        rawDiscount = Decimal.min(rawDiscount, new Decimal(effect.maxDiscount.amount));
+      if (maxDiscount !== undefined) {
+        rawDiscount = Decimal.min(rawDiscount, new Decimal(maxDiscount.amount));
       }
       const boundedDiscount = Decimal.min(rawDiscount, remainingCartSubtotal);
 
@@ -540,7 +627,7 @@ function applyRules(
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
         action: 'APPLY',
-        detail: `Applied ${effect.percent}% off order (${appliedTotal.toFixed(2)} ${currency})`,
+        detail: `Applied ${label} (${appliedTotal.toFixed(2)} ${currency})`,
         discountAmount: toMoney(appliedTotal, currency),
         skuAllocations: allocationRecord,
       });
@@ -690,6 +777,47 @@ function applyRules(
         ruleId: rule.id,
         action: 'APPLY',
         detail: `Applied BOGO (${eligibleGetUnits}x ${getLine.sku} at ${discountPercent.toFixed(0)}% off)`,
+        discountAmount: toMoney(appliedTotal, currency),
+        skuAllocations: allocationRecord,
+      });
+    } else if (effect.type === 'TIERED_QUANTITY') {
+      const allocations = new Map<string, Decimal>();
+      const tierLabels: string[] = [];
+      let anyTierReached = false;
+      for (const line of scopedLines) {
+        const tier = effect.tiers.filter(({ minQuantity }) => line.quantity >= minQuantity).at(-1);
+        if (tier === undefined) {
+          continue;
+        }
+        anyTierReached = true;
+        if (line.remainingSubtotal.lte(ZERO)) {
+          continue;
+        }
+        const discount = quantityTierDiscount(line, tier);
+        if (discount.gt(ZERO)) {
+          allocations.set(line.sku, discount);
+          tierLabels.push(`${line.quantity}x ${line.sku} at the ${tier.minQuantity}+ tier`);
+        }
+      }
+
+      if (allocations.size === 0) {
+        const detail = anyTierReached
+          ? `Rule "${rule.id}" produced 0.00 discount`
+          : `No item reaches the first tier of rule "${rule.id}" (${effect.tiers[0]!.minQuantity} units)`;
+        const reason = anyTierReached ? 'ZERO_DISCOUNT' : 'TIER_NOT_REACHED';
+        rejectedPromos.push({ ruleId: rule.id, reason, detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
+
+      markApplied(rule);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Applied quantity pricing (${tierLabels.join(', ')})`,
         discountAmount: toMoney(appliedTotal, currency),
         skuAllocations: allocationRecord,
       });

@@ -7,6 +7,7 @@ import {
   type CartItem,
   type PromoEvaluationInput,
   type PromoRule,
+  type QuantityTier,
 } from '../types.js';
 
 const AS_OF = '2026-06-15T12:00:00.000Z';
@@ -783,6 +784,177 @@ describe('item targeting and exclusions', () => {
   });
 });
 
+describe('spend tiers', () => {
+  const usd = (amount: string) => ({ amount, currency: 'USD' as const });
+  const spendTiers: PromoRule = {
+    id: 'SPEND', name: 'Spend more, save more', priority: 5, stackable: true,
+    effect: {
+      type: 'TIERED_SPEND',
+      tiers: [
+        { minSubtotal: usd('50.00'), percent: '10' },
+        { minSubtotal: usd('100.00'), percent: '20' },
+      ],
+    },
+  };
+  const oneItem = (price: string): CartItem[] => [{ sku: 'A', quantity: 1, unitPrice: usd(price) }];
+  const run = (items: CartItem[], rules: PromoRule[] = [spendTiers]) => calculate(makeBaseInput({ items, rules }));
+
+  it.each([
+    ['50.00', '5.00'],
+    ['99.99', '10.00'],
+    ['100.00', '20.00'],
+    ['250.00', '50.00'],
+  ])('takes the highest tier reached off the whole amount at %s', (price, discount) => {
+    expect(run(oneItem(price)).totalItemDiscount.amount).toBe(discount);
+  });
+
+  it('rejects the rule below the first tier, naming the spend needed, and claims no exclusivity', () => {
+    const fallback: PromoRule = {
+      id: 'FALLBACK', name: '5% off', priority: 6, stackable: true,
+      effect: { type: 'PERCENT_OFF_ORDER', percent: '5' },
+    };
+    const result = run(oneItem('49.99'), [{ ...spendTiers, stackable: false }, fallback]);
+    expect(result.appliedRuleIds).toEqual(['FALLBACK']);
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({
+        ruleId: 'SPEND', reason: 'TIER_NOT_REACHED', detail: expect.stringContaining('50.00'),
+      }),
+    ]);
+  });
+
+  it('counts and discounts only the targeted items', () => {
+    const items: CartItem[] = [
+      { sku: 'BOOT', quantity: 1, unitPrice: usd('60.00'), category: 'shoes' },
+      { sku: 'HAT', quantity: 1, unitPrice: usd('60.00'), category: 'hats' },
+    ];
+    const result = run(items, [{ ...spendTiers, appliesTo: { categories: ['shoes'] } }]);
+    expect(result.lineItems.map((l) => l.totalDiscount.amount)).toEqual(['6.00', '0.00']);
+  });
+
+  it('picks the tier from prices before discounts, and takes the percentage off what is left', () => {
+    const tenOff: PromoRule = {
+      id: 'TEN-OFF', name: '$10 off', priority: 1, stackable: true,
+      effect: { type: 'FIXED_OFF_ORDER', amount: usd('10.00') },
+    };
+    // $100 cart still earns 20%, off the remaining $90
+    expect(run(oneItem('100.00'), [tenOff, spendTiers]).totalItemDiscount.amount).toBe('28.00');
+  });
+
+  it('rejects the rule when a tier is in another currency', () => {
+    const effect: PromoRule['effect'] = {
+      type: 'TIERED_SPEND', tiers: [{ minSubtotal: { amount: '1.00', currency: 'EUR' }, percent: '10' }],
+    };
+    expect(run(oneItem('100.00'), [{ ...spendTiers, effect }]).rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'SPEND', reason: 'CURRENCY_MISMATCH' }),
+    ]);
+  });
+
+  it.each<[string, { minSubtotal: ReturnType<typeof usd>; percent: string }[]]>([
+    ['no tiers', []],
+    ['thresholds out of order', [{ minSubtotal: usd('100'), percent: '20' }, { minSubtotal: usd('50'), percent: '10' }]],
+    ['equal thresholds', [{ minSubtotal: usd('50'), percent: '10' }, { minSubtotal: usd('50.00'), percent: '20' }]],
+    ['a percentage over 100', [{ minSubtotal: usd('50'), percent: '101' }]],
+  ])('throws DomainValidationError for %s', (_label, tiers) => {
+    const effect: PromoRule['effect'] = { type: 'TIERED_SPEND', tiers };
+    expect(() => run(oneItem('100.00'), [{ ...spendTiers, effect }])).toThrow(DomainValidationError);
+  });
+});
+
+describe('quantity price breaks', () => {
+  const usd = (amount: string) => ({ amount, currency: 'USD' as const });
+  const breaks = (tiers: QuantityTier[], extra: Partial<PromoRule> = {}): PromoRule => ({
+    id: 'BULK', name: 'Bulk pricing', priority: 5, stackable: true,
+    effect: { type: 'TIERED_QUANTITY', tiers }, ...extra,
+  });
+  const unitPrices = breaks([
+    { minQuantity: 10, unitPrice: usd('8.00') },
+    { minQuantity: 50, unitPrice: usd('6.50') },
+  ]);
+  const units = (quantity: number, price = '10.00', sku = 'A'): CartItem => ({ sku, quantity, unitPrice: usd(price) });
+  const run = (items: CartItem[], rules: PromoRule[]) => calculate(makeBaseInput({ items, rules }));
+
+  it.each([
+    [10, '80.00'],
+    [49, '392.00'],
+    [50, '325.00'],
+  ])('charges every one of %i units at the price of the highest tier reached', (quantity, total) => {
+    expect(run([units(quantity)], [unitPrices]).finalSubtotal.amount).toBe(total);
+  });
+
+  it('takes a percentage off when the tier sets one', () => {
+    const rule = breaks([{ minQuantity: 3, percent: '10' }, { minQuantity: 6, percent: '25' }]);
+    expect(run([units(3)], [rule]).totalItemDiscount.amount).toBe('3.00');
+    expect(run([units(6)], [rule]).totalItemDiscount.amount).toBe('15.00');
+  });
+
+  it('counts each SKU on its own', () => {
+    const result = run([units(12), units(9, '10.00', 'B')], [unitPrices]);
+    expect(result.lineItems.map((l) => l.totalDiscount.amount)).toEqual(['24.00', '0.00']);
+  });
+
+  it('rejects the rule when no SKU reaches the first tier', () => {
+    const result = run([units(9), units(9, '10.00', 'B')], [unitPrices]);
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({
+        ruleId: 'BULK', reason: 'TIER_NOT_REACHED', detail: expect.stringContaining('10'),
+      }),
+    ]);
+  });
+
+  it('never raises a price that is already lower than the tier price', () => {
+    const result = run([units(10, '7.00')], [unitPrices]);
+    expect(result.finalSubtotal.amount).toBe('70.00');
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'BULK', reason: 'ZERO_DISCOUNT' }),
+    ]);
+  });
+
+  it('charges the exact tier total for sub-cent prices', () => {
+    expect(run([units(333, '0.0333')], [breaks([{ minQuantity: 100, unitPrice: usd('0.0125') }])])
+      .finalSubtotal.amount).toBe('4.16'); // 333 x 0.0125 = 4.1625
+  });
+
+  it.each([1, 9])('stacks to the same total whether a coupon runs before or after it (priority %i)', (priority) => {
+    const coupon: PromoRule = {
+      id: 'TEN', name: '10% off', priority, stackable: true, effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+    };
+    expect(run([units(10)], [coupon, unitPrices]).finalSubtotal.amount).toBe('72.00');
+  });
+
+  it.each([1, 9])('charges the tier price only for units a BOGO did not make free (priority %i)', (priority) => {
+    const bogo: PromoRule = {
+      id: 'BOGO', name: 'Buy 9 get 1', priority, stackable: true,
+      effect: { type: 'BOGO', buySku: 'A', buyQuantity: 9, getSku: 'A', getQuantity: 1 },
+    };
+    expect(run([units(10)], [bogo, unitPrices]).finalSubtotal.amount).toBe('72.00');
+  });
+
+  it('honors targeting', () => {
+    const result = run([units(10), units(10, '10.00', 'B')], [{ ...unitPrices, excludes: { skus: ['A'] } }]);
+    expect(result.lineItems.map((l) => l.totalDiscount.amount)).toEqual(['0.00', '20.00']);
+  });
+
+  it('rejects the rule when a tier price is in another currency', () => {
+    const rule = breaks([{ minQuantity: 1, unitPrice: { amount: '1.00', currency: 'EUR' } }]);
+    expect(run([units(10)], [rule]).rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'BULK', reason: 'CURRENCY_MISMATCH' }),
+    ]);
+  });
+
+  it.each<[string, unknown[]]>([
+    ['no tiers', []],
+    ['thresholds out of order', [{ minQuantity: 5, percent: '20' }, { minQuantity: 2, percent: '10' }]],
+    ['equal thresholds', [{ minQuantity: 5, percent: '10' }, { minQuantity: 5, percent: '20' }]],
+    ['a zero quantity', [{ minQuantity: 0, percent: '10' }]],
+    ['a fractional quantity', [{ minQuantity: 1.5, percent: '10' }]],
+    ['a percentage over 100', [{ minQuantity: 5, percent: '101' }]],
+    ['neither a percentage nor a price', [{ minQuantity: 5 }]],
+    ['both a percentage and a price', [{ minQuantity: 5, percent: '10', unitPrice: usd('1.00') }]],
+  ])('throws DomainValidationError for %s', (_label, tiers) => {
+    expect(() => run([units(10)], [breaks(tiers as QuantityTier[])])).toThrow(DomainValidationError);
+  });
+});
+
 describe('best-deal selection', () => {
   const usd = (amount: string) => ({ amount, currency: 'USD' as const });
   const percentOff = (id: string, priority: number, percent: string, extra: Partial<PromoRule> = {}): PromoRule => ({
@@ -908,6 +1080,20 @@ describe('best-deal selection', () => {
           { type: 'FREE_SHIPPING' },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1 + random(2), getSku: sku(), getQuantity: 1 },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1, getSku: sku(), getQuantity: 1, discountPercent: '50' },
+          {
+            type: 'TIERED_SPEND',
+            tiers: [
+              { minSubtotal: usd('30.00'), percent: String(random(40)) },
+              { minSubtotal: usd('80.00'), percent: String(random(60)) },
+            ],
+          },
+          {
+            type: 'TIERED_QUANTITY',
+            tiers: [
+              { minQuantity: 2, percent: String(random(40)) },
+              { minQuantity: 3, unitPrice: usd(String(random(30))) },
+            ],
+          },
         ];
         return {
           id: `R${i}`,

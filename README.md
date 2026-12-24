@@ -21,13 +21,13 @@ flowchart LR
 ### Zero-I/O Domain Boundary (`src/domain/`)
 Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No HTTP, database, filesystem (`fs`), environment reads, or wall-clock (`Date.now()`) calls exist in domain logic — evaluation time is passed explicitly via `asOf`.
 
-- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
+- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `SpendTier`, `QuantityTier`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
 - **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic ASCII SKU ascending tie-breaking.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
   3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
-  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `BOGO`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO offer, priced net of any earlier discounts.
+  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `BOGO`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO offer, priced net of any earlier discounts.
   5. `ZERO_FLOOR_CLAMP` — Non-negative line/shipping floor enforcement and final audit summary.
 
 ### Targeting and excluding items
@@ -50,6 +50,38 @@ Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, an
 - `FREE_SHIPPING` covers all shipping when the cart holds at least one targeted item.
 - `minSubtotal` is still checked against the whole cart.
 - A rule that targets nothing in the cart is rejected with `NO_ELIGIBLE_ITEMS`. A selector with no values is a validation error.
+
+### Tiered discounts
+A shopper gets the highest tier reached, and it covers every targeted item or unit, not just those past the threshold. List tiers in ascending order.
+
+`TIERED_SPEND` gives a larger percentage off as the shopper spends more:
+
+```json
+{
+  "type": "TIERED_SPEND",
+  "tiers": [
+    { "minSubtotal": { "amount": "50.00", "currency": "USD" }, "percent": "10" },
+    { "minSubtotal": { "amount": "100.00", "currency": "USD" }, "percent": "20" }
+  ]
+}
+```
+
+`TIERED_QUANTITY` gives price breaks by quantity. Each tier sets either a `unitPrice` or a `percent`:
+
+```json
+{
+  "type": "TIERED_QUANTITY",
+  "tiers": [
+    { "minQuantity": 10, "unitPrice": { "amount": "8.00", "currency": "USD" } },
+    { "minQuantity": 50, "unitPrice": { "amount": "6.50", "currency": "USD" } }
+  ]
+}
+```
+
+- The spend tier depends on the rule's targeted items at their original prices, so an earlier discount never drops the shopper to a lower tier. The percentage then comes off what is left to pay.
+- Quantity is counted per SKU. Units of different SKUs do not add up to reach a tier.
+- A `unitPrice` tier stacks like the matching percentage off: $8.00 on a $10.00 item, combined with 10% off, is $7.20 in either order. It never raises a price.
+- A rule whose first tier is not reached is rejected with `TIER_NOT_REACHED`.
 
 ### Choosing between conflicting rules
 The optional `selection` input decides which rules win when they cannot all apply. It works on both `evaluate` and `diff`, where it covers both rule sets.

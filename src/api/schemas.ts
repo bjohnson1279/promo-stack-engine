@@ -27,10 +27,25 @@ export const CartItemSchema = z.object({
   tags: z.array(z.string().min(1)).optional(),
 });
 
+const PercentSchema = z
+  .string()
+  .regex(NON_NEGATIVE_DECIMAL_REGEX, 'Must be a non-negative percentage string');
+
+// Tiers are strict, so a misspelled or conflicting field is an error instead of being ignored
+export const SpendTierSchema = z.strictObject({
+  minSubtotal: MoneySchema,
+  percent: PercentSchema,
+});
+
+export const QuantityTierSchema = z.union([
+  z.strictObject({ minQuantity: z.number().int().positive(), percent: PercentSchema }),
+  z.strictObject({ minQuantity: z.number().int().positive(), unitPrice: MoneySchema }),
+]);
+
 export const PromoEffectSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('PERCENT_OFF_ORDER'),
-    percent: z.string().regex(NON_NEGATIVE_DECIMAL_REGEX, 'Must be a non-negative percentage string'),
+    percent: PercentSchema,
     maxDiscount: MoneySchema.optional(),
   }),
   z.object({
@@ -40,7 +55,7 @@ export const PromoEffectSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('PERCENT_OFF_SKU'),
     targetSkus: z.array(z.string().min(1)).min(1),
-    percent: z.string().regex(NON_NEGATIVE_DECIMAL_REGEX, 'Must be a non-negative percentage string'),
+    percent: PercentSchema,
     maxDiscount: MoneySchema.optional(),
   }),
   z.object({
@@ -49,10 +64,15 @@ export const PromoEffectSchema = z.discriminatedUnion('type', [
     buyQuantity: z.number().int().positive(),
     getSku: z.string().min(1),
     getQuantity: z.number().int().positive(),
-    discountPercent: z
-      .string()
-      .regex(NON_NEGATIVE_DECIMAL_REGEX, 'Must be a non-negative percentage string')
-      .optional(),
+    discountPercent: PercentSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('TIERED_SPEND'),
+    tiers: z.array(SpendTierSchema).min(1),
+  }),
+  z.object({
+    type: z.literal('TIERED_QUANTITY'),
+    tiers: z.array(QuantityTierSchema).min(1),
   }),
   z.object({
     type: z.literal('FREE_SHIPPING'),
@@ -120,6 +140,7 @@ export const RejectionReasonSchema = z.enum([
   'CURRENCY_MISMATCH',
   'EXCLUSIVITY_CONFLICT',
   'NO_ELIGIBLE_ITEMS',
+  'TIER_NOT_REACHED',
   'ZERO_DISCOUNT',
 ]);
 

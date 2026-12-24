@@ -17,8 +17,10 @@ export {
   type PromoEvaluationResult,
   type PromoRule,
   type PromoSelection,
+  type QuantityTier,
   type RejectedPromo,
   type RejectionReason,
+  type SpendTier,
 } from './domain/types.js';
 export { buildServer, type BuildServerOptions } from './api/server.js';
 export {
