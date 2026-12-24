@@ -23,6 +23,12 @@ export type QuantityTier =
   | { readonly minQuantity: number; readonly percent: string; readonly unitPrice?: never }
   | { readonly minQuantity: number; readonly unitPrice: Money; readonly percent?: never };
 
+/** How many units of one SKU go into each bundle. */
+export interface BundleItem {
+  readonly sku: string;
+  readonly quantity: number;
+}
+
 export type PromoEffect =
   | {
       readonly type: 'PERCENT_OFF_ORDER';
@@ -38,6 +44,20 @@ export type PromoEffect =
       readonly targetSkus: readonly string[];
       readonly percent: string;
       readonly maxDiscount?: Money;
+    }
+  | {
+      /** Takes the amount off every unit of the target SKUs, down to zero. */
+      readonly type: 'FIXED_OFF_SKU';
+      readonly targetSkus: readonly string[];
+      readonly amount: Money;
+      /** Caps the whole discount, across all units and SKUs. */
+      readonly maxDiscount?: Money;
+    }
+  | {
+      /** Sells each complete set of the listed items for one price. */
+      readonly type: 'BUNDLE';
+      readonly items: readonly BundleItem[];
+      readonly price: Money;
     }
   | {
       readonly type: 'BOGO';
