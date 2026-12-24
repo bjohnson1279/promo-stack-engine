@@ -25,7 +25,7 @@ const app = await buildApp({
   client,
   tables,
   identify: () => ({ storeId: 'dev', actor: 'local-developer', permissions: Object.values(ROUTES) }),
-  marketCurrencies: parseMarketCurrencies(process.env['MARKET_CURRENCIES']),
+  marketCurrencies: parseMarketCurrencies(process.env['MARKET_CURRENCIES'] ?? '{"US":"USD"}'),
   logger: true,
 });
 

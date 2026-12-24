@@ -226,12 +226,22 @@ function findShadowed(rules: readonly CheckedRule[]): RuleFinding[] {
 function findCurrencyMismatch(
   { rule, markets, allowedCurrencies }: CheckedRule,
   currencyOf: (market: string) => CurrencyCode | undefined,
+  listedCurrencies: readonly CurrencyCode[],
 ): RuleFinding[] {
   const report = (message: string): RuleFinding[] => [
     { code: 'CURRENCY_MISMATCH', severity: 'WARNING', ruleId: rule.id, relatedRuleIds: [], message },
   ];
   if (allowedCurrencies.length === 0) {
     return report(`Rule ${quote(rule.id)} has amounts in more than one currency, so it can never apply`);
+  }
+  if (
+    markets === undefined &&
+    listedCurrencies.length > 0 &&
+    !allowedCurrencies.some((currency) => listedCurrencies.includes(currency))
+  ) {
+    return report(
+      `Rule ${quote(rule.id)} has amounts in ${allowedCurrencies.join(', ')}, which none of the listed markets uses`,
+    );
   }
   const mismatched = (markets ?? []).flatMap((market) => {
     const currency = currencyOf(market);
@@ -295,7 +305,7 @@ export function checkRules(input: RuleCheckInput): RuleFinding[] {
   const usable = current.filter(({ cartCurrencies }) => cartCurrencies.length > 0);
   return [
     ...inverted,
-    ...current.flatMap((checked) => findCurrencyMismatch(checked, currencyOf)),
+    ...current.flatMap((checked) => findCurrencyMismatch(checked, currencyOf, Object.values(marketCurrencies))),
     ...findDuplicateCodes(usable),
     ...findShadowed(usable),
   ];

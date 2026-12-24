@@ -164,6 +164,14 @@ describe('CURRENCY_MISMATCH', () => {
     expect(find('CURRENCY_MISMATCH', [first({ markets: ['DE'], effect: fixed('5.00') })])).toEqual([]);
   });
 
+  it('finds a rule for every market whose currency none of them uses', () => {
+    expect(check({ effect: fixed('5.00', 'CAD') })).toMatchObject([
+      { ruleId: 'FIRST', message: expect.stringMatching(/CAD.*none of the listed markets/) },
+    ]);
+    expect(check({ effect: fixed('5.00', 'EUR') })).toEqual([]);
+    expect(find('CURRENCY_MISMATCH', [first({ effect: fixed('5.00', 'CAD') })])).toEqual([]);
+  });
+
   it('finds a rule that mixes currencies, even without a list of markets', () => {
     const mixed = first({ minSubtotal: money('50.00', 'EUR'), effect: fixed('5.00', 'USD') });
     expect(find('CURRENCY_MISMATCH', [mixed])).toMatchObject([

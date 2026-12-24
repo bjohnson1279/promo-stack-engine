@@ -86,7 +86,7 @@ The engine's [rule set check](../README.md#checking-a-rule-set) runs on every cr
 - A rule with limits never counts as always in the way, because it can run out.
 - The currency of a budget is not checked.
 
-To compare rules with the currency of their markets, set `MARKET_CURRENCIES`, for example `MARKET_CURRENCIES='{"US":"USD","DE":"EUR"}'`. Without it, only rules that mix currencies are found. In AWS, it comes from the [stack's settings](../infra/README.md#before-the-first-deployment).
+`MARKET_CURRENCIES` lists the currency of each market. The dev server and the [AWS setup](../infra/README.md#before-the-first-deployment) default to the US only, `{"US":"USD"}`. To add a market later, add it to the list, such as `{"US":"USD","DE":"EUR"}`. No code changes.
 
 ### Quotes
 

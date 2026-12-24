@@ -272,7 +272,7 @@ The package exports `PromoRuleSchema`, the Zod schema the API uses for a rule, s
 
 Each finding has a `ruleId`, the `relatedRuleIds`, and a `message`. The answer is a 200 whatever it finds. A rule that `evaluate` would refuse is an error here too.
 
-- `marketCurrencies` is optional. Only the markets listed in it are compared with a rule's `markets`.
+- `marketCurrencies` is optional. Only the markets listed in it are compared with a rule's `markets`. A rule for every market is reported when none of the listed markets uses its currency.
 - `asOf` is optional. Rules that ended before it are not compared with others.
 - `limitedRuleIds` is optional. It lists rules that can run out, which never count as always in the way.
 - A rule is blocked by an earlier one that does not stack or shares its `exclusivityGroup`. A rule that does not stack is also blocked by any earlier one that applies.
