@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Stateless, zero-I/O promotional stacking and rule-evaluation engine with deterministic calculate(), shadow-validation diff(), and a Fastify REST API wrapper.",
   "type": "module",
+  "workspaces": [
+    "service"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },

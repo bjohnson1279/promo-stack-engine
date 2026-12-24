@@ -28,7 +28,12 @@ export {
   type RuleDiscount,
   type SpendTier,
 } from './domain/types.js';
-export { PromoRuleSchema } from './api/schemas.js';
+export {
+  CustomerDetailsSchema,
+  PromoEvaluationInputSchema,
+  PromoRuleSchema,
+} from './api/schemas.js';
+export { registerErrorHandlers } from './api/error-handler.js';
 export { buildServer, type BuildServerOptions } from './api/server.js';
 export {
   PROBLEM_CONTENT_TYPE,

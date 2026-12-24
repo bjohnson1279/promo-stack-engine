@@ -249,7 +249,7 @@ The engine has no catalog or stock data, so it returns the gift, and your cart a
 - Rejected rules are not listed.
 
 ### Validating stored rules
-The package exports `PromoRuleSchema`, the Zod schema the API uses for a rule, so a service that stores rules can check them the same way. `calculate()` still makes some checks of its own, such as tier order.
+The package exports `PromoRuleSchema`, the Zod schema the API uses for a rule, so a service that stores rules can check them the same way. It also exports `PromoEvaluationInputSchema`, `CustomerDetailsSchema`, and `registerErrorHandlers`. `calculate()` still makes some checks of its own, such as tier order.
 
 ### Choosing between conflicting rules
 The optional `selection` input decides which rules win when they cannot all apply. It works on both `evaluate` and `diff`, where it covers both rule sets.
@@ -267,6 +267,9 @@ An evaluation that would need to compare more than 256 combinations is a validat
 - `POST /v1/promotions/evaluate` — Deterministic promotional stacking evaluation.
 - `POST /v1/promotions/diff` — Shadow-validation comparison of legacy vs. candidate rule sets.
 - All 4xx/5xx responses return RFC 7807 `application/problem+json` payloads.
+
+### Promo service (`service/`)
+The engine takes its rules with every request and remembers nothing. The [promo service](service/README.md) stores rules, publishes them, and prices carts within usage limits and budgets. It is a separate package in this repository, and the engine never imports from it.
 
 ## Sample Payloads
 
@@ -405,6 +408,6 @@ docker compose --profile test run --rm test
 ```
 
 ## CI & Security Automation
-- **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 22 and 24 for pushes and PRs to `main`.
+- **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 22 and 24 for pushes and PRs to `main`. A second job tests the [promo service](service/README.md) against a local DynamoDB.
 - **Dependabot Alerts & Auto-Merge** (`.github/dependabot.yml` + `.github/workflows/dependabot-auto-merge.yml`): Weekly grouped minor/patch updates for `npm` (including a coordinated `zod-ecosystem` group) and `github-actions`, plus Dependabot security alert PRs. Automatically verifies (`typecheck`, `test`, `build`), approves, and enables squash auto-merge once all checks pass (non-security major updates are never auto-merged).
 - **Default-Branch PR Sync** (`.github/workflows/dependabot-update-prs.yml`): Automatically comments `@dependabot rebase` on open Dependabot PRs targeting `main` whenever `main` is updated.
