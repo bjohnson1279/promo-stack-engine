@@ -27,7 +27,7 @@ Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
   3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
-  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
+  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `BOGO_ANY`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
   5. `ZERO_FLOOR_CLAMP` — Non-negative line/shipping floor enforcement and final audit summary.
 
 ### Targeting and excluding items
@@ -87,6 +87,28 @@ Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, an
 - Each unit can be in only one bundle or BOGO. The rule that runs first gets the units.
 - Percentage discounts stack in either order: a $40.00 bundle with 10% off is $36.00. A bundle never raises a price.
 - A cart without a complete set is rejected with `NO_ELIGIBLE_ITEMS`.
+
+### Buy any, get one free
+`BOGO` names one buy SKU and one get SKU. `BOGO_ANY` counts every item the rule targets together, so it covers a whole category. This one is "buy any 2 shoes, get 1 free, max 2 per order":
+
+```json
+{
+  "id": "SHOES-B2G1",
+  "name": "Buy any 2 shoes, get 1 free",
+  "priority": 10,
+  "stackable": true,
+  "appliesTo": { "categories": ["shoes"] },
+  "effect": { "type": "BOGO_ANY", "buyQuantity": 2, "getQuantity": 1, "maxPerOrder": 2 }
+}
+```
+
+- The free units are the cheapest in the whole targeted set, not the cheapest of each three. Six shoes give two free units: the two cheapest of the six.
+- "Cheapest" means the lowest list price, so the choice does not depend on which other discounts ran first. The free unit then comes off at its current price, net of those discounts. Use `excludes` to keep clearance items out.
+- `maxPerOrder` caps how many times the offer applies. With a `getQuantity` of 2 and a `maxPerOrder` of 1, two units are free. Omit it for no limit.
+- `discountPercent` makes it a partial discount, such as "50" for half off.
+- The shopper must have the free unit in the cart: three shoes for "buy 2, get 1". A smaller cart is rejected with `NO_ELIGIBLE_ITEMS`.
+- Each unit can be in only one bundle or BOGO. This rule uses the cheapest units as its bought ones too, which leaves the dearest for later offers.
+- Items listed at 0.00, such as gifts, do not count. Without `appliesTo`, the rule covers the whole cart.
 
 ### Tiered discounts
 A shopper gets the highest tier reached, and it covers every targeted item or unit, not just those past the threshold. List tiers in ascending order.

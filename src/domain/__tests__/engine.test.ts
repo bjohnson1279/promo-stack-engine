@@ -1158,6 +1158,130 @@ describe('fixed-price bundles', () => {
   });
 });
 
+describe('BOGO across a category', () => {
+  const usd = (amount: string) => ({ amount, currency: 'USD' as const });
+  const shoe = (sku: string, price: string, quantity = 1, tags: string[] = []): CartItem => ({
+    sku, quantity, unitPrice: usd(price), category: 'shoes', tags,
+  });
+  type AnyBogo = Extract<PromoRule['effect'], { type: 'BOGO_ANY' }>;
+  const anyShoes = (effect: Partial<AnyBogo> = {}, extra: Partial<PromoRule> = {}): PromoRule => ({
+    id: 'SHOES', name: 'Buy any 2 shoes, get 1 free', priority: 5, stackable: true,
+    appliesTo: { categories: ['shoes'] },
+    effect: { type: 'BOGO_ANY', buyQuantity: 2, getQuantity: 1, ...effect },
+    ...extra,
+  });
+  const run = (items: CartItem[], rules: PromoRule[], overrides: Partial<PromoEvaluationInput> = {}) =>
+    calculate(makeBaseInput({ items, rules, ...overrides }));
+  const discounts = (result: ReturnType<typeof calculate>) =>
+    Object.fromEntries(
+      result.lineItems.filter((l) => l.totalDiscount.amount !== '0.00').map((l) => [l.sku, l.totalDiscount.amount]),
+    );
+
+  it('makes the cheapest of three different shoes free and ignores other categories', () => {
+    const socks: CartItem = { sku: 'SOCKS', quantity: 5, unitPrice: usd('3.00'), category: 'socks' };
+    const result = run([shoe('A', '80.00'), shoe('B', '50.00'), shoe('C', '60.00'), socks], [anyShoes()]);
+    expect(discounts(result)).toEqual({ B: '50.00' });
+  });
+
+  it('gives one free unit per complete set, always the cheapest units in the cart', () => {
+    const result = run([shoe('A', '90.00', 4), shoe('B', '20.00'), shoe('C', '30.00', 2)], [anyShoes()]);
+    expect(discounts(result)).toEqual({ B: '20.00', C: '30.00' }); // 7 units, 2 sets
+  });
+
+  it('stops at maxPerOrder', () => {
+    const items = [shoe('A', '90.00', 8), shoe('B', '10.00', 4)]; // 12 units, 4 sets
+    expect(discounts(run(items, [anyShoes()]))).toEqual({ B: '40.00' });
+    expect(discounts(run(items, [anyShoes({ maxPerOrder: 2 })]))).toEqual({ B: '20.00' });
+  });
+
+  it('counts maxPerOrder in uses of the offer, not free units', () => {
+    const effect = { buyQuantity: 1, getQuantity: 2, maxPerOrder: 1 };
+    expect(discounts(run([shoe('A', '10.00', 9)], [anyShoes(effect)]))).toEqual({ A: '20.00' });
+  });
+
+  it('supports a partial discount', () => {
+    const result = run([shoe('A', '80.00', 2), shoe('B', '50.00')], [anyShoes({ discountPercent: '50' })]);
+    expect(discounts(result)).toEqual({ B: '25.00' });
+  });
+
+  it('is rejected when there is no complete set', () => {
+    expect(run([shoe('A', '80.00'), shoe('B', '50.00')], [anyShoes()]).rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'SHOES', reason: 'NO_ELIGIBLE_ITEMS' }),
+    ]);
+  });
+
+  it('counts neither excluded items nor items listed at 0.00', () => {
+    const rule = anyShoes({}, { excludes: { tags: ['clearance'] } });
+    const pair = [shoe('A', '80.00'), shoe('B', '50.00')];
+    expect(discounts(run([...pair, shoe('SALE', '5.00', 1, ['clearance'])], [rule]))).toEqual({});
+    expect(discounts(run([...pair, shoe('GIFT', '0.00')], [rule]))).toEqual({});
+    expect(discounts(run([...pair, shoe('GIFT', '0.00'), shoe('C', '60.00')], [rule]))).toEqual({ B: '50.00' });
+  });
+
+  it.each([1, 9])('charges the same whether a percentage off runs before or after (priority %i)', (priority) => {
+    // 90% off makes A the cheapest to pay for, but B has the lowest list price
+    const sale: PromoRule = {
+      id: 'SALE', name: '90% off A', priority, stackable: true,
+      effect: { type: 'PERCENT_OFF_SKU', targetSkus: ['A'], percent: '90' },
+    };
+    const result = run([shoe('A', '100.00'), shoe('B', '50.00'), shoe('C', '70.00')], [sale, anyShoes()]);
+    expect(discounts(result)).toEqual({ A: '90.00', B: '50.00' });
+  });
+
+  it('takes the free unit off at its already discounted price', () => {
+    const half: PromoRule = {
+      id: 'HALF', name: '50% off', priority: 1, stackable: true,
+      effect: { type: 'PERCENT_OFF_ORDER', percent: '50' },
+    };
+    expect(run([shoe('A', '10.00', 3)], [half, anyShoes()]).finalSubtotal.amount).toBe('10.00');
+  });
+
+  it('uses up buy units as well as free ones, and leaves the dearest for later offers', () => {
+    const pairOfA: PromoRule = {
+      id: 'PAIR', name: 'Buy A get A', priority: 9, stackable: true,
+      effect: { type: 'BOGO', buySku: 'A', buyQuantity: 1, getSku: 'A', getQuantity: 1 },
+    };
+    // One use takes the three B units and leaves both A units
+    const spare = run([shoe('A', '90.00', 2), shoe('B', '10.00', 3)], [anyShoes(), pairOfA]);
+    expect(discounts(spare)).toEqual({ A: '90.00', B: '10.00' });
+    // Here it needs one A as a buy unit, so PAIR has only one left
+    const short = run([shoe('A', '90.00', 2), shoe('B', '10.00', 2)], [anyShoes(), pairOfA]);
+    expect(short.appliedRuleIds).toEqual(['SHOES']);
+    expect(discounts(short)).toEqual({ B: '10.00' });
+  });
+
+  it('gives nothing more to a unit it already made free', () => {
+    const fiveOff: PromoRule = {
+      id: 'FIVE', name: '$5 off each A', priority: 9, stackable: true,
+      effect: { type: 'FIXED_OFF_SKU', targetSkus: ['A'], amount: usd('5.00') },
+    };
+    expect(discounts(run([shoe('A', '20.00', 3)], [anyShoes(), fiveOff]))).toEqual({ A: '30.00' });
+  });
+
+  it('gives shared units to the better offer under BEST_DEAL', () => {
+    const items = [shoe('A', '90.00', 2), shoe('B', '10.00')];
+    const pairOfA: PromoRule = {
+      id: 'PAIR', name: 'Buy A get A', priority: 9, stackable: true,
+      effect: { type: 'BOGO', buySku: 'A', buyQuantity: 1, getSku: 'A', getQuantity: 1 },
+    };
+    expect(run(items, [anyShoes(), pairOfA]).appliedRuleIds).toEqual(['SHOES']);
+    const best = run(items, [anyShoes(), pairOfA], { selection: 'BEST_DEAL' });
+    expect(best.appliedRuleIds).toEqual(['PAIR']);
+    expect(best.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'SHOES', reason: 'EXCLUSIVITY_CONFLICT', conflictingRuleId: 'PAIR' }),
+    ]);
+  });
+
+  it.each([
+    ['a zero buyQuantity', { buyQuantity: 0 }],
+    ['a fractional getQuantity', { getQuantity: 1.5 }],
+    ['a zero maxPerOrder', { maxPerOrder: 0 }],
+    ['a discount over 100%', { discountPercent: '101' }],
+  ])('throws DomainValidationError for %s', (_label, effect) => {
+    expect(() => run([shoe('A', '10.00', 3)], [anyShoes(effect)])).toThrow(DomainValidationError);
+  });
+});
+
 describe('best-deal selection', () => {
   const usd = (amount: string) => ({ amount, currency: 'USD' as const });
   const percentOff = (id: string, priority: number, percent: string, extra: Partial<PromoRule> = {}): PromoRule => ({
@@ -1289,6 +1413,7 @@ describe('best-deal selection', () => {
           },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1 + random(2), getSku: sku(), getQuantity: 1 },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1, getSku: sku(), getQuantity: 1, discountPercent: '50' },
+          { type: 'BOGO_ANY', buyQuantity: 1 + random(2), getQuantity: 1 + random(2), maxPerOrder: 1 + random(2) },
           {
             type: 'TIERED_SPEND',
             tiers: [
@@ -1310,6 +1435,7 @@ describe('best-deal selection', () => {
           priority: random(4),
           stackable: random(5) !== 0,
           ...(random(2) === 0 ? { exclusivityGroup: `G${random(2)}` } : {}),
+          ...(random(3) === 0 ? { excludes: { skus: [sku()] } } : {}),
           effect: effects[random(effects.length)]!,
         };
       });

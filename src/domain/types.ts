@@ -68,6 +68,20 @@ export type PromoEffect =
       readonly discountPercent?: string;
     }
   | {
+      /**
+       * Buy any N of the rule's items, get M more discounted. Units of different SKUs
+       * count together, and the units with the lowest list prices get the discount.
+       * Set appliesTo on the rule to limit it to a category.
+       */
+      readonly type: 'BOGO_ANY';
+      readonly buyQuantity: number;
+      readonly getQuantity: number;
+      /** Defaults to 100, which is free. */
+      readonly discountPercent?: string;
+      /** How many times the offer applies in one cart. Omitted means no limit. */
+      readonly maxPerOrder?: number;
+    }
+  | {
       /** The highest tier reached by the rule's items, at their original prices, applies to all of them. */
       readonly type: 'TIERED_SPEND';
       /** In ascending threshold order. */
