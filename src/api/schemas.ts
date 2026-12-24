@@ -82,6 +82,14 @@ export const PromoEffectSchema = z.discriminatedUnion('type', [
     getQuantity: z.number().int().positive(),
     discountPercent: PercentSchema.optional(),
   }),
+  // Strict, so a misspelled maxPerOrder is an error instead of an uncapped offer
+  z.strictObject({
+    type: z.literal('BOGO_ANY'),
+    buyQuantity: z.number().int().positive(),
+    getQuantity: z.number().int().positive(),
+    discountPercent: PercentSchema.optional(),
+    maxPerOrder: z.number().int().positive().optional(),
+  }),
   z.object({
     type: z.literal('TIERED_SPEND'),
     tiers: z.array(SpendTierSchema).min(1),
