@@ -296,6 +296,44 @@ describe('Fastify REST API routes', () => {
     });
   });
 
+  describe('shipping discounts', () => {
+    const usd = (amount: string) => ({ amount, currency: 'USD' });
+    const evaluate = (effect: object) =>
+      app.inject({
+        method: 'POST',
+        url: '/v1/promotions/evaluate',
+        payload: {
+          market: 'US',
+          currency: 'USD',
+          asOf: '2026-06-15T12:00:00.000Z',
+          shippingCost: usd('12.00'),
+          items: [{ sku: 'A', quantity: 1, unitPrice: usd('10.00') }],
+          rules: [{ id: 'SHIP', name: 'ship', priority: 1, stackable: true, effect }],
+        },
+      });
+
+    it.each([
+      ['an amount', { type: 'FIXED_OFF_SHIPPING', amount: usd('5.00') }, '7.00'],
+      ['a percentage', { type: 'PERCENT_OFF_SHIPPING', percent: '50' }, '6.00'],
+      ['a capped percentage', { type: 'PERCENT_OFF_SHIPPING', percent: '50', maxDiscount: usd('4.00') }, '8.00'],
+    ])('takes %s off shipping', async (_label, effect, finalShipping) => {
+      const res = await evaluate(effect);
+      expect(res.statusCode).toBe(200);
+      expect(res.json().finalShipping.amount).toBe(finalShipping);
+    });
+
+    it.each([
+      ['a missing amount', { type: 'FIXED_OFF_SHIPPING' }],
+      ['a misspelled cap', { type: 'PERCENT_OFF_SHIPPING', percent: '50', maxDiscout: usd('4.00') }],
+      ['a cap on a fixed amount', { type: 'FIXED_OFF_SHIPPING', amount: usd('5.00'), maxDiscount: usd('4.00') }],
+    ])('returns 400 for %s', async (_label, effect) => {
+      const res = await evaluate(effect);
+      expect(res.statusCode).toBe(400);
+      // The effect type itself must be known, so the error is about the field
+      expect(JSON.stringify(res.json().errors)).not.toContain('invalid_union');
+    });
+  });
+
   describe('customer conditions', () => {
     const usd = (amount: string) => ({ amount, currency: 'USD' });
     const base = {
