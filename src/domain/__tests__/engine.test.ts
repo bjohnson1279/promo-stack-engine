@@ -1837,11 +1837,70 @@ describe('best-deal selection', () => {
       let largest = 0;
       for (let mask = 0; mask < 1 << rules.length; mask += 1) {
         const subset = rules.filter((_, i) => (mask >> i) & 1);
-        const total = saving(calculate(makeBaseInput({ items, rules: subset })));
+        const result = calculate(makeBaseInput({ items, rules: subset }));
+        expect(result.ruleDiscounts.map(({ ruleId }) => ruleId)).toEqual(result.appliedRuleIds);
+        expect(
+          result.ruleDiscounts.reduce((sum, { discount }) => sum.plus(discount.amount), new Decimal(0)).toFixed(2),
+          `rule discounts, round ${round}`,
+        ).toBe(result.totalDiscount.amount);
+        const total = saving(result);
         largest = Math.max(largest, total);
       }
       expect(saving(bestDeal(rules, { items })), `round ${round}`).toBe(largest);
     }
+  });
+});
+
+describe('ruleDiscounts', () => {
+  const usd = (amount: string): Money => ({ amount, currency: 'USD' });
+  const rule = (id: string, priority: number, effect: PromoRule['effect'], extra: Partial<PromoRule> = {}): PromoRule => ({
+    id, name: id, priority, stackable: true, effect, ...extra,
+  });
+  const tote = (value?: string, quantity = 1): PromoRule['effect'] => ({
+    type: 'FREE_GIFT', sku: 'TOTE', quantity, ...(value !== undefined ? { value: usd(value) } : {}),
+  });
+  const run = (rules: PromoRule[]) => calculate(makeBaseInput({ rules }));
+
+  it('lists what each rule took off items and shipping, in the order they applied', () => {
+    const result = run([
+      rule('SHIP', 3, { type: 'FREE_SHIPPING' }),
+      rule('FIVE', 2, { type: 'FIXED_OFF_ORDER', amount: usd('5.00') }),
+      rule('TEN', 1, { type: 'PERCENT_OFF_ORDER', percent: '10' }),
+    ]);
+    expect(result.ruleDiscounts).toEqual([
+      { ruleId: 'TEN', discount: usd('3.00') },
+      { ruleId: 'FIVE', discount: usd('5.00') },
+      { ruleId: 'SHIP', discount: usd('10.00') },
+    ]);
+    expect(result.totalDiscount).toEqual(usd('18.00'));
+  });
+
+  it('reports what a rule really took off when the price runs out first', () => {
+    const result = run([
+      rule('BIG', 1, { type: 'FIXED_OFF_ORDER', amount: usd('25.00') }),
+      rule('MORE', 2, { type: 'FIXED_OFF_ORDER', amount: usd('25.00') }),
+    ]);
+    expect(result.ruleDiscounts.map(({ discount }) => discount.amount)).toEqual(['25.00', '5.00']);
+  });
+
+  it('leaves out rejected rules, and is empty without rules', () => {
+    const result = run([
+      rule('WINS', 1, { type: 'PERCENT_OFF_ORDER', percent: '10' }, { exclusivityGroup: 'G' }),
+      rule('LOSES', 2, { type: 'PERCENT_OFF_ORDER', percent: '20' }, { exclusivityGroup: 'G' }),
+    ]);
+    expect(result.ruleDiscounts.map(({ ruleId }) => ruleId)).toEqual(['WINS']);
+    expect(run([]).ruleDiscounts).toEqual([]);
+  });
+
+  it('reports the stated value of a gift apart from the discount', () => {
+    const result = run([rule('TOTE', 1, tote('12.50', 2))]);
+    expect(result.ruleDiscounts).toEqual([{ ruleId: 'TOTE', discount: usd('0.00'), giftValue: usd('25.00') }]);
+    expect(result.totalDiscount).toEqual(usd('0.00'));
+  });
+
+  it('tells a gift worth 0.00 from a gift without a stated value', () => {
+    expect(run([rule('G', 1, tote('0.00'))]).ruleDiscounts[0]?.giftValue).toEqual(usd('0.00'));
+    expect(run([rule('G', 1, tote())]).ruleDiscounts[0]).not.toHaveProperty('giftValue');
   });
 });
 

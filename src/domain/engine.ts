@@ -22,6 +22,7 @@ import {
   type PromoSelection,
   type QuantityTier,
   type RejectedPromo,
+  type RuleDiscount,
 } from './types.js';
 
 const ZERO = new Decimal(0);
@@ -606,6 +607,7 @@ interface AppliedRules {
   readonly workingLines: readonly WorkingLineItem[];
   readonly appliedRuleIds: string[];
   readonly remainingShipping: Decimal;
+  readonly ruleDiscounts: RuleDiscount[];
   readonly earnedGifts: EarnedGift[];
   readonly rejectedPromos: RejectedPromo[];
   readonly auditTrail: AuditEntry[];
@@ -640,6 +642,7 @@ function applyRules(
   const rejectedPromos: RejectedPromo[] = [];
   const auditTrail: AuditEntry[] = [];
   const appliedRuleIds: string[] = [];
+  const ruleDiscounts: RuleDiscount[] = [];
   const earnedGifts: EarnedGift[] = [];
   let remainingShipping = shippingCost;
 
@@ -678,8 +681,16 @@ function applyRules(
   const claimedGroups = new Map<string, string>();
   let lockedByNonStackableId: string | null = null;
 
-  const markApplied = (rule: PromoRule): void => {
+  const markApplied = (rule: PromoRule, discount: Decimal): void => {
     appliedRuleIds.push(rule.id);
+    ruleDiscounts.push({
+      ruleId: rule.id,
+      discount: toMoney(discount, currency),
+      // Left out rather than 0.00 when no value is stated, so callers can tell the two apart
+      ...(rule.effect.type === 'FREE_GIFT' && rule.effect.value !== undefined
+        ? { giftValue: toMoney(giftValue(rule), currency) }
+        : {}),
+    });
     if (rule.exclusivityGroup !== undefined) {
       claimedGroups.set(rule.exclusivityGroup, rule.id);
     }
@@ -821,7 +832,7 @@ function applyRules(
       );
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      markApplied(rule);
+      markApplied(rule, appliedTotal);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -862,7 +873,7 @@ function applyRules(
       );
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      markApplied(rule);
+      markApplied(rule, appliedTotal);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -910,7 +921,7 @@ function applyRules(
       );
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      markApplied(rule);
+      markApplied(rule, appliedTotal);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -952,7 +963,7 @@ function applyRules(
       }
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      markApplied(rule);
+      markApplied(rule, appliedTotal);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -1015,7 +1026,7 @@ function applyRules(
       }
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      markApplied(rule);
+      markApplied(rule, appliedTotal);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -1078,7 +1089,7 @@ function applyRules(
       const allocations = new Map<string, Decimal>([[getLine.sku, boundedDiscount]]);
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      markApplied(rule);
+      markApplied(rule, appliedTotal);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -1134,7 +1145,7 @@ function applyRules(
       }
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      markApplied(rule);
+      markApplied(rule, appliedTotal);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -1175,7 +1186,7 @@ function applyRules(
 
       const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
 
-      markApplied(rule);
+      markApplied(rule, appliedTotal);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -1200,7 +1211,7 @@ function applyRules(
       }
 
       remainingShipping = remainingShipping.minus(discount);
-      markApplied(rule);
+      markApplied(rule, discount);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -1218,7 +1229,7 @@ function applyRules(
       }
 
       earnedGifts.push({ ruleId: rule.id, sku: effect.sku, quantity: effect.quantity });
-      markApplied(rule);
+      markApplied(rule, ZERO);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
@@ -1228,7 +1239,15 @@ function applyRules(
     }
   }
 
-  return { workingLines, appliedRuleIds, remainingShipping, earnedGifts, rejectedPromos, auditTrail };
+  return {
+    workingLines,
+    appliedRuleIds,
+    remainingShipping,
+    ruleDiscounts,
+    earnedGifts,
+    rejectedPromos,
+    auditTrail,
+  };
 }
 
 /** The SKUs whose units a rule uses up, so that no other offer can use them. */
@@ -1523,7 +1542,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
   }
 
   const applied = applyRules(sortedEligible, cartLines, shippingCost, input.currency, plan);
-  const { workingLines, appliedRuleIds, remainingShipping, earnedGifts } = applied;
+  const { workingLines, appliedRuleIds, remainingShipping, ruleDiscounts, earnedGifts } = applied;
   rejectedPromos.push(...applied.rejectedPromos);
   auditTrail.push(...applied.auditTrail);
 
@@ -1574,6 +1593,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     finalShipping: toMoney(finalShipping, input.currency),
     grandTotal: toMoney(grandTotal, input.currency),
     lineItems,
+    ruleDiscounts,
     earnedGifts,
     appliedRuleIds,
     rejectedPromos,

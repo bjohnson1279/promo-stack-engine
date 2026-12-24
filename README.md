@@ -21,7 +21,7 @@ flowchart LR
 ### Zero-I/O Domain Boundary (`src/domain/`)
 Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No HTTP, database, filesystem (`fs`), environment reads, or wall-clock (`Date.now()`) calls exist in domain logic — evaluation time is passed explicitly via `asOf`.
 
-- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `EarnedGift`, `GiftDelta`, `ItemSelector`, `CustomerDetails`, `CustomerConditions`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
+- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `EarnedGift`, `GiftDelta`, `ItemSelector`, `CustomerDetails`, `CustomerConditions`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `RuleDiscount`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
 - **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic ASCII SKU ascending tie-breaking.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, [customer](#customer-conditions), currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
@@ -228,6 +228,29 @@ The engine has no catalog or stock data, so it returns the gift, and your cart a
 - `value` is optional and is what one unit is worth. Only `BEST_DEAL` uses it, to weigh the gift against a discount. Without it, a gift never wins over a discount there.
 - `diff` lists gifts whose quantity changed in `giftDeltas`, and any change makes `isMatch` false.
 
+### Discount per rule
+`ruleDiscounts` lists what each applied rule gave the shopper, in the order the rules applied. Use it to charge a promo budget or report on a campaign:
+
+```json
+{
+  "ruleDiscounts": [
+    { "ruleId": "SHOES-20", "discount": { "amount": "12.00", "currency": "USD" } },
+    {
+      "ruleId": "TOTE-75",
+      "discount": { "amount": "0.00", "currency": "USD" },
+      "giftValue": { "amount": "25.00", "currency": "USD" }
+    }
+  ]
+}
+```
+
+- `discount` is the money the rule took off items or shipping. The amounts add up to `totalDiscount` exactly.
+- `giftValue` is the gift's stated `value` times its quantity. It is not part of any total, and it is left out when the rule states no `value`.
+- Rejected rules are not listed.
+
+### Validating stored rules
+The package exports `PromoRuleSchema`, the Zod schema the API uses for a rule, so a service that stores rules can check them the same way. `calculate()` still makes some checks of its own, such as tier order.
+
 ### Choosing between conflicting rules
 The optional `selection` input decides which rules win when they cannot all apply. It works on both `evaluate` and `diff`, where it covers both rule sets.
 
@@ -317,6 +340,9 @@ An evaluation that would need to compare more than 256 combinations is a validat
       "appliedRuleIds": ["FIXED-10"]
     }
   ],
+  "ruleDiscounts": [
+    { "ruleId": "FIXED-10", "discount": { "amount": "10.00", "currency": "USD" } }
+  ],
   "earnedGifts": [],
   "appliedRuleIds": ["FIXED-10"],
   "rejectedPromos": [],
@@ -379,6 +405,6 @@ docker compose --profile test run --rm test
 ```
 
 ## CI & Security Automation
-- **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 22 for pushes and PRs to `main`.
+- **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 22 and 24 for pushes and PRs to `main`.
 - **Dependabot Alerts & Auto-Merge** (`.github/dependabot.yml` + `.github/workflows/dependabot-auto-merge.yml`): Weekly grouped minor/patch updates for `npm` (including a coordinated `zod-ecosystem` group) and `github-actions`, plus Dependabot security alert PRs. Automatically verifies (`typecheck`, `test`, `build`), approves, and enables squash auto-merge once all checks pass (non-security major updates are never auto-merged).
 - **Default-Branch PR Sync** (`.github/workflows/dependabot-update-prs.yml`): Automatically comments `@dependabot rebase` on open Dependabot PRs targeting `main` whenever `main` is updated.

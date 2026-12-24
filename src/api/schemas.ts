@@ -247,6 +247,12 @@ export const EarnedGiftSchema = z.object({
   quantity: z.number().int().positive(),
 });
 
+export const RuleDiscountSchema = z.object({
+  ruleId: z.string(),
+  discount: MoneySchema,
+  giftValue: MoneySchema.optional(),
+});
+
 export const PromoEvaluationResultSchema = z.object({
   evaluationId: z.string(),
   market: z.string(),
@@ -261,6 +267,7 @@ export const PromoEvaluationResultSchema = z.object({
   finalShipping: MoneySchema,
   grandTotal: MoneySchema,
   lineItems: z.array(LineItemAdjustmentSchema).readonly(),
+  ruleDiscounts: z.array(RuleDiscountSchema).readonly(),
   earnedGifts: z.array(EarnedGiftSchema).readonly(),
   appliedRuleIds: z.array(z.string()).readonly(),
   rejectedPromos: z.array(RejectedPromoSchema).readonly(),

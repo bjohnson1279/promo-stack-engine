@@ -25,8 +25,10 @@ export {
   type QuantityTier,
   type RejectedPromo,
   type RejectionReason,
+  type RuleDiscount,
   type SpendTier,
 } from './domain/types.js';
+export { PromoRuleSchema } from './api/schemas.js';
 export { buildServer, type BuildServerOptions } from './api/server.js';
 export {
   PROBLEM_CONTENT_TYPE,
