@@ -6,6 +6,8 @@ import {
   type AuditEntry,
   type CartItem,
   type CurrencyCode,
+  type CustomerConditions,
+  type CustomerDetails,
   type ItemSelector,
   type LineItemAdjustment,
   type LineItemDiffDelta,
@@ -77,6 +79,46 @@ function normalizeCodes(codes: readonly string[] | undefined): string[] {
   return [...unique].sort(compareAscii);
 }
 
+/** Drops empty details, and sorts segments so their order never matters. */
+function normalizeCustomer(customer: CustomerDetails | undefined): CustomerDetails {
+  const segments = [...new Set(customer?.segments ?? [])].sort(compareAscii);
+  return {
+    ...(customer?.isFirstOrder !== undefined ? { isFirstOrder: customer.isFirstOrder } : {}),
+    ...(segments.length > 0 ? { segments } : {}),
+    ...(customer?.loyaltyTier !== undefined ? { loyaltyTier: customer.loyaltyTier } : {}),
+  };
+}
+
+function validateCustomerConditions(conditions: CustomerConditions, fieldName: string): void {
+  const lists = [conditions.segments, conditions.loyaltyTiers].filter((list) => list !== undefined);
+  if (!conditions.firstOrderOnly && lists.length === 0) {
+    throw new DomainValidationError(`${fieldName} must set at least one condition`);
+  }
+  if (lists.some((list) => list.length === 0 || list.some((value) => !value.trim()))) {
+    throw new DomainValidationError(`${fieldName} lists must hold at least one value, and no empty values`);
+  }
+}
+
+/** Describes the first condition the customer does not meet, or returns null when all are met. */
+function getUnmetCustomerCondition(
+  { firstOrderOnly, segments, loyaltyTiers }: CustomerConditions,
+  customer: CustomerDetails,
+): string | null {
+  if (firstOrderOnly && customer.isFirstOrder !== true) {
+    return "the customer's first order";
+  }
+  if (segments !== undefined && !segments.some((segment) => customer.segments?.includes(segment))) {
+    return `customers in segments [${segments.join(', ')}]`;
+  }
+  if (
+    loyaltyTiers !== undefined &&
+    (customer.loyaltyTier === undefined || !loyaltyTiers.includes(customer.loyaltyTier))
+  ) {
+    return `customers in loyalty tiers [${loyaltyTiers.join(', ')}]`;
+  }
+  return null;
+}
+
 function canonicalizeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(canonicalizeValue);
@@ -103,6 +145,7 @@ function computeEvaluationId(
   shippingCost: Money,
   normalizedItems: readonly CartItem[],
   codes: readonly string[],
+  customer: CustomerDetails,
   selection: PromoSelection,
   sortedRules: readonly PromoRule[],
 ): string {
@@ -114,6 +157,7 @@ function computeEvaluationId(
     items: normalizedItems,
     // Omitted when empty so evaluations without codes keep their existing IDs
     ...(codes.length > 0 ? { codes } : {}),
+    ...(Object.keys(customer).length > 0 ? { customer } : {}),
     // Likewise omitted for the default
     ...(selection !== 'PRIORITY' ? { selection } : {}),
     rules: sortedRules,
@@ -358,6 +402,9 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
     }
     if (rule.minSubtotal !== undefined) {
       parseNonNegativeDecimal(rule.minSubtotal.amount, `rules[${rule.id}].minSubtotal.amount`);
+    }
+    if (rule.customerConditions !== undefined) {
+      validateCustomerConditions(rule.customerConditions, `rules[${rule.id}].customerConditions`);
     }
     if (rule.appliesTo !== undefined) {
       validateSelector(rule.appliesTo, `rules[${rule.id}].appliesTo`);
@@ -1229,7 +1276,7 @@ function findBestDeal(
  * Deterministic, stateless, zero-I/O promotional stacking evaluation engine.
  *
  * 5-stage pipeline:
- *   1. MARKET_FILTER    — market, schedule (asOf), coupon code, currency, and minSubtotal eligibility
+ *   1. MARKET_FILTER    — market, schedule (asOf), coupon code, customer, currency, and minSubtotal eligibility
  *   2. PRIORITY_SORT    — deterministic priority ascending, then rule.id ascending
  *   3. MUTUAL_EXCLUSION — exclusivityGroup and non-stackable conflict resolution
  *   4. PRORATION_APPLY  — Largest Remainder penny-exact proration & effect application
@@ -1251,6 +1298,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
   } = validateAndNormalizeInput(input);
 
   const codes = normalizeCodes(input.codes);
+  const customer = normalizeCustomer(input.customer);
 
   const evaluationId = computeEvaluationId(
     input.market,
@@ -1259,6 +1307,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     toMoney(shippingCost, input.currency),
     normalizedItems,
     codes,
+    customer,
     input.selection ?? 'PRIORITY',
     canonicalRules,
   );
@@ -1272,7 +1321,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
   const auditTrail: AuditEntry[] = [];
 
   // -------------------------------------------------------------------------
-  // Stage 1: MARKET_FILTER (market, active window, coupon code, currency, minSubtotal)
+  // Stage 1: MARKET_FILTER (market, active window, coupon code, customer, currency, minSubtotal)
   // -------------------------------------------------------------------------
   const eligibleAfterFilter: PromoRule[] = [];
 
@@ -1296,6 +1345,17 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     if (rule.code !== undefined && !codes.includes(normalizeCode(rule.code))) {
       const detail = `Rule "${rule.id}" requires a coupon code that was not provided`;
       rejectedPromos.push({ ruleId: rule.id, reason: 'CODE_NOT_PROVIDED', detail });
+      auditTrail.push({ stage: 'MARKET_FILTER', ruleId: rule.id, action: 'REJECT', detail });
+      continue;
+    }
+
+    const unmetCondition =
+      rule.customerConditions !== undefined
+        ? getUnmetCustomerCondition(rule.customerConditions, customer)
+        : null;
+    if (unmetCondition !== null) {
+      const detail = `Rule "${rule.id}" is only for ${unmetCondition}`;
+      rejectedPromos.push({ ruleId: rule.id, reason: 'CUSTOMER_NOT_ELIGIBLE', detail });
       auditTrail.push({ stage: 'MARKET_FILTER', ruleId: rule.id, action: 'REJECT', detail });
       continue;
     }
@@ -1331,7 +1391,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       stage: 'MARKET_FILTER',
       ruleId: rule.id,
       action: 'PASS',
-      detail: `Rule "${rule.id}" passed market, schedule, coupon code, currency, and subtotal checks`,
+      detail: `Rule "${rule.id}" passed market, schedule, coupon code, customer, currency, and subtotal checks`,
     });
   }
 

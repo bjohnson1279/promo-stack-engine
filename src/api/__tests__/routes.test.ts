@@ -296,6 +296,67 @@ describe('Fastify REST API routes', () => {
     });
   });
 
+  describe('customer conditions', () => {
+    const usd = (amount: string) => ({ amount, currency: 'USD' });
+    const base = {
+      market: 'US',
+      currency: 'USD',
+      asOf: '2026-06-15T12:00:00.000Z',
+      shippingCost: usd('0.00'),
+      items: [{ sku: 'A', quantity: 1, unitPrice: usd('100.00') }],
+    };
+    const rule = (customerConditions: unknown) => ({
+      id: 'GOLD-15',
+      name: 'Gold members get 15% off',
+      priority: 1,
+      stackable: true,
+      customerConditions,
+      effect: { type: 'PERCENT_OFF_ORDER', percent: '15' },
+    });
+    const evaluate = (customer: unknown, customerConditions: unknown = { loyaltyTiers: ['gold'] }) =>
+      app.inject({
+        method: 'POST',
+        url: '/v1/promotions/evaluate',
+        payload: { ...base, customer, rules: [rule(customerConditions)] },
+      });
+
+    it('gives the discount only to a customer who meets them', async () => {
+      const gold = await evaluate({ isFirstOrder: false, segments: ['vip'], loyaltyTier: 'gold' });
+      expect(gold.statusCode).toBe(200);
+      expect(gold.json().grandTotal.amount).toBe('85.00');
+
+      const silver = await evaluate({ loyaltyTier: 'silver' });
+      expect(silver.statusCode).toBe(200);
+      expect(silver.json().grandTotal.amount).toBe('100.00');
+      expect(silver.json().rejectedPromos[0].reason).toBe('CUSTOMER_NOT_ELIGIBLE');
+    });
+
+    it('passes the customer to diff', async () => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/promotions/diff',
+        payload: {
+          ...base,
+          customer: { loyaltyTier: 'gold' },
+          legacyRules: [],
+          candidateRules: [rule({ loyaltyTiers: ['gold'] })],
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().addedRuleIds).toEqual(['GOLD-15']);
+    });
+
+    it.each([
+      ['a misspelled condition', { loyaltyTier: 'gold' }, { loyaltyTier: ['gold'] }],
+      ['a rule with no conditions', { loyaltyTier: 'gold' }, {}],
+      ['an empty condition list', { loyaltyTier: 'gold' }, { segments: [] }],
+      ['firstOrderOnly set to false', { isFirstOrder: true }, { firstOrderOnly: false }],
+      ['an unknown customer detail', { loyaltyTier: 'gold', email: 'a@example.com' }, { loyaltyTiers: ['gold'] }],
+    ])('returns 400 for %s', async (_label, customer, conditions) => {
+      expect((await evaluate(customer, conditions)).statusCode).toBe(400);
+    });
+  });
+
   it('POST /v1/promotions/diff returns shadow-validation diff result', async () => {
     const res = await app.inject({
       method: 'POST',

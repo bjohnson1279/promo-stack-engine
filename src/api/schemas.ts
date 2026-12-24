@@ -115,6 +115,25 @@ export const ItemSelectorSchema = z
     'Must list at least one SKU, category, or tag',
   );
 
+// Strict, so a misspelled detail is an error, and personal data the engine has no use for is refused
+export const CustomerDetailsSchema = z.strictObject({
+  isFirstOrder: z.boolean().optional(),
+  segments: z.array(z.string().min(1)).optional(),
+  loyaltyTier: z.string().min(1).optional(),
+});
+
+// Strict, so a misspelled condition is an error instead of opening the rule to everyone
+export const CustomerConditionsSchema = z
+  .strictObject({
+    firstOrderOnly: z.literal(true).optional(),
+    segments: z.array(z.string().min(1)).min(1).optional(),
+    loyaltyTiers: z.array(z.string().min(1)).min(1).optional(),
+  })
+  .refine(
+    (conditions) => Object.values(conditions).some((condition) => condition !== undefined),
+    'Must set at least one customer condition',
+  );
+
 export const PromoRuleSchema = z.object({
   id: z.string().min(1),
   code: z.string().min(1).optional(),
@@ -124,6 +143,7 @@ export const PromoRuleSchema = z.object({
   startsAt: z.string().datetime({ offset: true }).optional(),
   endsAt: z.string().datetime({ offset: true }).optional(),
   minSubtotal: MoneySchema.optional(),
+  customerConditions: CustomerConditionsSchema.optional(),
   exclusivityGroup: z.string().min(1).optional(),
   stackable: z.boolean(),
   appliesTo: ItemSelectorSchema.optional(),
@@ -140,6 +160,7 @@ export const PromoEvaluationInputSchema = z.object({
   items: z.array(CartItemSchema),
   shippingCost: MoneySchema,
   codes: z.array(z.string().min(1)).optional(),
+  customer: CustomerDetailsSchema.optional(),
   selection: PromoSelectionSchema.optional(),
   rules: z.array(PromoRuleSchema),
 });
@@ -151,6 +172,7 @@ export const PromoDiffInputSchema = z.object({
   items: z.array(CartItemSchema),
   shippingCost: MoneySchema,
   codes: z.array(z.string().min(1)).optional(),
+  customer: CustomerDetailsSchema.optional(),
   selection: PromoSelectionSchema.optional(),
   legacyRules: z.array(PromoRuleSchema),
   candidateRules: z.array(PromoRuleSchema),
@@ -160,6 +182,7 @@ export const RejectionReasonSchema = z.enum([
   'MARKET_MISMATCH',
   'NOT_ACTIVE',
   'CODE_NOT_PROVIDED',
+  'CUSTOMER_NOT_ELIGIBLE',
   'MIN_SUBTOTAL_NOT_MET',
   'CURRENCY_MISMATCH',
   'EXCLUSIVITY_CONFLICT',
