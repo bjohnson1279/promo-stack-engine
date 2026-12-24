@@ -8,6 +8,8 @@ import {
   type CurrencyCode,
   type CustomerConditions,
   type CustomerDetails,
+  type EarnedGift,
+  type GiftDelta,
   type ItemSelector,
   type LineItemAdjustment,
   type LineItemDiffDelta,
@@ -526,6 +528,17 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
         validateTierOrder(rule.effect.tiers.map((tier) => new Decimal(tier.minQuantity)), field);
         break;
       }
+      case 'FREE_GIFT':
+        if (!rule.effect.sku.trim()) {
+          throw new DomainValidationError(`rules[${rule.id}].effect.sku must be non-empty`);
+        }
+        if (!Number.isInteger(rule.effect.quantity) || rule.effect.quantity <= 0) {
+          throw new DomainValidationError(`rules[${rule.id}].effect.quantity must be a positive integer`);
+        }
+        if (rule.effect.value !== undefined) {
+          parseNonNegativeDecimal(rule.effect.value.amount, `rules[${rule.id}].effect.value.amount`);
+        }
+        break;
       case 'FREE_SHIPPING':
         break;
     }
@@ -578,6 +591,10 @@ function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): s
         ? `tier currency ${mismatch.currency} does not match cart currency ${cartCurrency}`
         : null;
     }
+    case 'FREE_GIFT':
+      return rule.effect.value !== undefined && rule.effect.value.currency !== cartCurrency
+        ? `gift value currency ${rule.effect.value.currency} does not match cart currency ${cartCurrency}`
+        : null;
     case 'BOGO':
     case 'BOGO_ANY':
     case 'FREE_SHIPPING':
@@ -589,6 +606,7 @@ interface AppliedRules {
   readonly workingLines: readonly WorkingLineItem[];
   readonly appliedRuleIds: string[];
   readonly remainingShipping: Decimal;
+  readonly earnedGifts: EarnedGift[];
   readonly rejectedPromos: RejectedPromo[];
   readonly auditTrail: AuditEntry[];
 }
@@ -597,8 +615,9 @@ interface AppliedRules {
 interface BestDealPlan {
   readonly allowedRuleIds: ReadonlySet<string>;
   readonly appliedRuleIds: readonly string[];
-  readonly totalDiscount: Decimal;
-  readonly priorityDiscount: Decimal;
+  /** Total discount plus the stated value of the gifts. */
+  readonly saving: Decimal;
+  readonly prioritySaving: Decimal;
 }
 
 /**
@@ -606,7 +625,7 @@ interface BestDealPlan {
  *   MUTUAL_EXCLUSION (exclusivityGroup & stackable enforcement)
  *   PRORATION_APPLY  (effect application)
  * A rule claims its exclusivity only in markApplied, so a rule that produces
- * no discount never blocks a later one.
+ * no discount or gift never blocks a later one.
  *
  * Works on copies of `cartLines`, so BEST_DEAL can try several combinations.
  */
@@ -621,6 +640,7 @@ function applyRules(
   const rejectedPromos: RejectedPromo[] = [];
   const auditTrail: AuditEntry[] = [];
   const appliedRuleIds: string[] = [];
+  const earnedGifts: EarnedGift[] = [];
   let remainingShipping = shippingCost;
 
   const applySkuAllocations = (
@@ -1188,10 +1208,27 @@ function applyRules(
         detail: `Applied ${label} (${discount.toFixed(2)} ${currency})`,
         discountAmount: toMoney(discount, currency),
       });
+    } else if (effect.type === 'FREE_GIFT') {
+      // A gift that the caller already added at 0.00 must not earn itself
+      if (!scopedLines.some((line) => line.originalSubtotal.gt(ZERO))) {
+        const detail = `No paid cart item earns the gift of rule "${rule.id}"`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      earnedGifts.push({ ruleId: rule.id, sku: effect.sku, quantity: effect.quantity });
+      markApplied(rule);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Earned free gift (${effect.quantity}x ${effect.sku})`,
+      });
     }
   }
 
-  return { workingLines, appliedRuleIds, remainingShipping, rejectedPromos, auditTrail };
+  return { workingLines, appliedRuleIds, remainingShipping, earnedGifts, rejectedPromos, auditTrail };
 }
 
 /** The SKUs whose units a rule uses up, so that no other offer can use them. */
@@ -1223,9 +1260,16 @@ function competes(a: PromoRule, b: PromoRule, lines: readonly WorkingLineItem[])
   return !a.stackable || !b.stackable || sharesGroup(a, b) || sharesOfferSku(a, b, lines);
 }
 
+/** The stated value of the gift a rule earns, or zero for any other rule. */
+function giftValue({ effect }: PromoRule): Decimal {
+  return effect.type === 'FREE_GIFT' && effect.value !== undefined
+    ? new Decimal(effect.value.amount).mul(effect.quantity)
+    : ZERO;
+}
+
 /**
- * Finds the rule combination with the largest total discount (items plus
- * shipping). Every combination is applied in priority order. Returns undefined
+ * Finds the rule combination with the largest saving: the discount on items and
+ * shipping, plus the stated value of gifts. Every combination is applied in priority order. Returns undefined
  * when nothing beats the priority outcome, so ties keep that outcome.
  */
 function findBestDeal(
@@ -1235,21 +1279,28 @@ function findBestDeal(
   currency: CurrencyCode,
 ): BestDealPlan | undefined {
   const tryRules = (candidates: readonly PromoRule[]) => {
-    const { workingLines, appliedRuleIds, remainingShipping } = applyRules(
+    const { workingLines, appliedRuleIds, remainingShipping, earnedGifts } = applyRules(
       candidates,
       cartLines,
       shippingCost,
       currency,
     );
-    const totalDiscount = workingLines.reduce(
+    const discount = workingLines.reduce(
       (sum, line) => sum.plus(line.totalDiscount),
       shippingCost.minus(remainingShipping),
     );
-    return { appliedRuleIds, totalDiscount };
+    const saving = candidates
+      .filter((rule) => appliedRuleIds.includes(rule.id))
+      .reduce((sum, rule) => sum.plus(giftValue(rule)), discount);
+    return { appliedRuleIds, earnedGifts, saving };
   };
 
-  // A rule that saves nothing on the untouched cart never will, so it is no choice to make
-  const useful = rules.filter((rule) => tryRules([rule]).totalDiscount.gt(ZERO));
+  // A rule that gives nothing on the untouched cart never will, so it is no choice to make.
+  // A gift without a value is one, because it can still block a rule that saves money.
+  const useful = rules.filter((rule) => {
+    const { saving, earnedGifts } = tryRules([rule]);
+    return saving.gt(ZERO) || earnedGifts.length > 0;
+  });
   if (!useful.some((a, i) => useful.slice(i + 1).some((b) => competes(a, b, cartLines)))) {
     return undefined;
   }
@@ -1290,11 +1341,11 @@ function findBestDeal(
   }
   combinations.push(...nonStackable.map((rule) => [rule]));
 
-  const priorityDiscount = tryRules(rules).totalDiscount;
-  let best: { chosen: PromoRule[]; appliedRuleIds: string[]; totalDiscount: Decimal } | undefined;
+  const prioritySaving = tryRules(rules).saving;
+  let best: { chosen: PromoRule[]; appliedRuleIds: string[]; saving: Decimal } | undefined;
   for (const chosen of combinations) {
     const outcome = tryRules(useful.filter((rule) => chosen.includes(rule)));
-    if (outcome.totalDiscount.gt(best?.totalDiscount ?? priorityDiscount)) {
+    if (outcome.saving.gt(best?.saving ?? prioritySaving)) {
       best = { chosen, ...outcome };
     }
   }
@@ -1302,15 +1353,15 @@ function findBestDeal(
     return undefined;
   }
 
-  const { chosen, appliedRuleIds, totalDiscount } = best;
+  const { chosen, appliedRuleIds, saving } = best;
   return {
-    // Rules that save nothing stay in, so they are rejected for their own reason
+    // Rules that give nothing stay in, so they are rejected for their own reason
     allowedRuleIds: new Set(
       rules.filter((rule) => chosen.includes(rule) || !useful.includes(rule)).map((rule) => rule.id),
     ),
     appliedRuleIds,
-    totalDiscount,
-    priorityDiscount,
+    saving,
+    prioritySaving,
   };
 }
 
@@ -1325,7 +1376,7 @@ function findBestDeal(
  *   5. ZERO_FLOOR_CLAMP — clamp line/shipping totals >= 0.00 & emit final audit summary
  *
  * Stages 3 and 4 run together, one rule at a time, so that only a rule that
- * actually applied a discount can exclude a later one.
+ * actually gave a discount or gift can exclude a later one.
  *
  * With `selection: 'BEST_DEAL'`, the rule combination that saves the most is
  * chosen before stage 3, and only its rules are admitted.
@@ -1461,15 +1512,18 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
       ? findBestDeal(sortedEligible, cartLines, shippingCost, input.currency)
       : undefined;
   if (plan !== undefined) {
+    const giftNote = sortedEligible.some((rule) => giftValue(rule).gt(ZERO))
+      ? ', counting gifts at their stated value'
+      : '';
     auditTrail.push({
       stage: 'MUTUAL_EXCLUSION',
       action: 'SELECT',
-      detail: `Best deal: [${plan.appliedRuleIds.join(', ')}] saves ${plan.totalDiscount.toFixed(2)} ${input.currency}, priority order would save ${plan.priorityDiscount.toFixed(2)} ${input.currency}`,
+      detail: `Best deal: [${plan.appliedRuleIds.join(', ')}] saves ${plan.saving.toFixed(2)} ${input.currency}, priority order would save ${plan.prioritySaving.toFixed(2)} ${input.currency}${giftNote}`,
     });
   }
 
   const applied = applyRules(sortedEligible, cartLines, shippingCost, input.currency, plan);
-  const { workingLines, appliedRuleIds, remainingShipping } = applied;
+  const { workingLines, appliedRuleIds, remainingShipping, earnedGifts } = applied;
   rejectedPromos.push(...applied.rejectedPromos);
   auditTrail.push(...applied.auditTrail);
 
@@ -1520,10 +1574,27 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     finalShipping: toMoney(finalShipping, input.currency),
     grandTotal: toMoney(grandTotal, input.currency),
     lineItems,
+    earnedGifts,
     appliedRuleIds,
     rejectedPromos,
     auditTrail,
   };
+}
+
+function giftQuantity(gifts: readonly EarnedGift[], sku: string): number {
+  return gifts.filter((gift) => gift.sku === sku).reduce((sum, gift) => sum + gift.quantity, 0);
+}
+
+/** Compares gifts by SKU, whichever rules earned them. */
+function compareGifts(legacy: readonly EarnedGift[], candidate: readonly EarnedGift[]): GiftDelta[] {
+  const skus = [...new Set([...legacy, ...candidate].map(({ sku }) => sku))].sort(compareAscii);
+  return skus
+    .map((sku) => ({
+      sku,
+      legacyQuantity: giftQuantity(legacy, sku),
+      candidateQuantity: giftQuantity(candidate, sku),
+    }))
+    .filter(({ legacyQuantity, candidateQuantity }) => legacyQuantity !== candidateQuantity);
 }
 
 /**
@@ -1565,11 +1636,14 @@ export function diff(
     };
   });
 
+  const giftDeltas = compareGifts(legacyResult.earnedGifts, candidateResult.earnedGifts);
+
   const isMatch =
     grandTotalDelta.isZero() &&
     totalDiscountDelta.isZero() &&
     addedRuleIds.length === 0 &&
     removedRuleIds.length === 0 &&
+    giftDeltas.length === 0 &&
     lineItemDeltas.every((entry) => new Decimal(entry.delta.amount).isZero());
 
   return {
@@ -1581,6 +1655,7 @@ export function diff(
     addedRuleIds,
     removedRuleIds,
     lineItemDeltas,
+    giftDeltas,
     legacyResult,
     candidateResult,
   };

@@ -106,6 +106,14 @@ export type PromoEffect =
       readonly type: 'PERCENT_OFF_SHIPPING';
       readonly percent: string;
       readonly maxDiscount?: Money;
+    }
+  | {
+      /** Earns an item for the caller to add to the cart. It changes no totals. */
+      readonly type: 'FREE_GIFT';
+      readonly sku: string;
+      readonly quantity: number;
+      /** What one unit is worth. Only BEST_DEAL reads it, and omitted counts as 0.00. */
+      readonly value?: Money;
     };
 
 export type ExclusivityGroup = string;
@@ -201,10 +209,17 @@ export interface LineItemAdjustment {
   readonly appliedRuleIds: readonly string[];
 }
 
+/** A free item for the caller to add to the cart. The engine does not check stock. */
+export interface EarnedGift {
+  readonly ruleId: string;
+  readonly sku: string;
+  readonly quantity: number;
+}
+
 /**
  * How to choose between rules that cannot all apply together.
  * PRIORITY: the first in priority order wins. BEST_DEAL: the combination with
- * the largest total discount wins, and ties fall back to PRIORITY.
+ * the largest total discount, plus the stated value of its gifts, wins, and ties fall back to PRIORITY.
  */
 export type PromoSelection = 'PRIORITY' | 'BEST_DEAL';
 
@@ -236,6 +251,8 @@ export interface PromoEvaluationResult {
   readonly finalShipping: Money;
   readonly grandTotal: Money;
   readonly lineItems: readonly LineItemAdjustment[];
+  /** One entry per applied gift rule, in the order the rules applied. */
+  readonly earnedGifts: readonly EarnedGift[];
   readonly appliedRuleIds: readonly string[];
   readonly rejectedPromos: readonly RejectedPromo[];
   readonly auditTrail: readonly AuditEntry[];
@@ -248,6 +265,13 @@ export interface LineItemDiffDelta {
   readonly delta: Money;
 }
 
+/** A gift SKU whose earned quantity differs between the two rule sets. */
+export interface GiftDelta {
+  readonly sku: string;
+  readonly legacyQuantity: number;
+  readonly candidateQuantity: number;
+}
+
 export interface PromoDiffResult {
   readonly legacyEvaluationId: string;
   readonly candidateEvaluationId: string;
@@ -257,6 +281,8 @@ export interface PromoDiffResult {
   readonly addedRuleIds: readonly string[];
   readonly removedRuleIds: readonly string[];
   readonly lineItemDeltas: readonly LineItemDiffDelta[];
+  /** Only the gifts that differ. */
+  readonly giftDeltas: readonly GiftDelta[];
   readonly legacyResult: PromoEvaluationResult;
   readonly candidateResult: PromoEvaluationResult;
 }

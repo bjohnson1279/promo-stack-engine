@@ -1515,6 +1515,157 @@ describe('partial shipping discounts', () => {
   });
 });
 
+describe('free gifts', () => {
+  const usd = (amount: string): Money => ({ amount, currency: 'USD' });
+  const gift = (id: string, priority: number, sku: string, extra: Partial<PromoRule> = {}, value?: string): PromoRule => ({
+    id, name: id, priority, stackable: true, ...extra,
+    effect: { type: 'FREE_GIFT', sku, quantity: 1, ...(value !== undefined ? { value: usd(value) } : {}) },
+  });
+  const percentOff = (id: string, priority: number, percent: string, extra: Partial<PromoRule> = {}): PromoRule => ({
+    id, name: id, priority, stackable: true, effect: { type: 'PERCENT_OFF_ORDER', percent }, ...extra,
+  });
+  const cart = (amount: string): CartItem[] => [
+    { sku: 'BAG', quantity: 1, unitPrice: usd(amount), category: 'bags' },
+  ];
+  const run = (rules: PromoRule[], items = cart('80.00'), overrides: Partial<PromoEvaluationInput> = {}) =>
+    calculate(makeBaseInput({ items, rules, ...overrides }));
+  const spend75 = { minSubtotal: usd('75.00') };
+
+  it('returns the gift as an earned item and leaves the totals and lines alone', () => {
+    const result = run([gift('TOTE-75', 1, 'TOTE', spend75, '25.00')]);
+    expect(result.earnedGifts).toEqual([{ ruleId: 'TOTE-75', sku: 'TOTE', quantity: 1 }]);
+    expect(result.appliedRuleIds).toEqual(['TOTE-75']);
+    expect(result.totalDiscount.amount).toBe('0.00');
+    expect(result.grandTotal.amount).toBe('90.00');
+    expect(result.lineItems.map(({ sku }) => sku)).toEqual(['BAG']);
+    expect(result.auditTrail).toContainEqual(
+      expect.objectContaining({ stage: 'PRORATION_APPLY', ruleId: 'TOTE-75', action: 'APPLY' }),
+    );
+  });
+
+  it('earns nothing below the spend, and reports no gifts', () => {
+    const result = run([gift('TOTE-75', 1, 'TOTE', spend75)], cart('74.99'));
+    expect(result.earnedGifts).toEqual([]);
+    expect(result.rejectedPromos[0]?.reason).toBe('MIN_SUBTOTAL_NOT_MET');
+  });
+
+  it('counts the spend before discounts', () => {
+    const result = run([percentOff('HALF', 1, '50'), gift('TOTE-75', 2, 'TOTE', spend75)]);
+    expect(result.appliedRuleIds).toEqual(['HALF', 'TOTE-75']);
+    expect(result.earnedGifts).toHaveLength(1);
+  });
+
+  it('lists the gifts of several rules in priority order', () => {
+    const result = run([gift('B', 2, 'MUG'), gift('A', 1, 'TOTE')]);
+    expect(result.earnedGifts.map(({ sku }) => sku)).toEqual(['TOTE', 'MUG']);
+  });
+
+  it('gives only the best gift reached when rules share a group', () => {
+    const rules = [
+      gift('OVER-150', 1, 'JACKET', { minSubtotal: usd('150.00'), exclusivityGroup: 'GIFT' }),
+      gift('OVER-75', 2, 'TOTE', { ...spend75, exclusivityGroup: 'GIFT' }),
+    ];
+    expect(run(rules, cart('80.00')).earnedGifts.map(({ sku }) => sku)).toEqual(['TOTE']);
+    expect(run(rules, cart('200.00')).earnedGifts.map(({ sku }) => sku)).toEqual(['JACKET']);
+  });
+
+  it('blocks later rules when it does not stack', () => {
+    const result = run([gift('SOLO', 1, 'TOTE', { stackable: false }), percentOff('TEN', 2, '10')]);
+    expect(result.appliedRuleIds).toEqual(['SOLO']);
+  });
+
+  it.each<[string, CartItem[], Partial<PromoRule>]>([
+    ['an empty cart', [], {}],
+    ['a cart that holds only the gift at 0.00', [{ sku: 'TOTE', quantity: 1, unitPrice: usd('0.00') }], {}],
+    ['a cart without a targeted item', cart('80.00'), { appliesTo: { categories: ['shoes'] } }],
+  ])('earns nothing for %s', (_label, items, extra) => {
+    const result = run([gift('G', 1, 'TOTE', extra)], items);
+    expect(result.earnedGifts).toEqual([]);
+    expect(result.appliedRuleIds).toEqual([]);
+    expect(result.rejectedPromos[0]?.reason).toBe('NO_ELIGIBLE_ITEMS');
+  });
+
+  it('stays earned when the caller sends the gift back at 0.00', () => {
+    const items: CartItem[] = [...cart('80.00'), { sku: 'TOTE', quantity: 1, unitPrice: usd('0.00') }];
+    const result = run([gift('TOTE-75', 1, 'TOTE', spend75)], items);
+    expect(result.earnedGifts).toEqual([{ ruleId: 'TOTE-75', sku: 'TOTE', quantity: 1 }]);
+    expect(result.grandTotal.amount).toBe('90.00');
+  });
+
+  it('rejects a stated value in another currency', () => {
+    const rule = gift('G', 1, 'TOTE');
+    const result = run([
+      { ...rule, effect: { type: 'FREE_GIFT', sku: 'TOTE', quantity: 1, value: { amount: '25.00', currency: 'EUR' } } },
+    ]);
+    expect(result.rejectedPromos[0]).toMatchObject({
+      reason: 'CURRENCY_MISMATCH', detail: expect.stringContaining('gift value currency EUR'),
+    });
+  });
+
+  it.each<[string, Partial<Extract<PromoRule['effect'], { type: 'FREE_GIFT' }>>]>([
+    ['a blank SKU', { sku: ' ' }],
+    ['a zero quantity', { quantity: 0 }],
+    ['a fractional quantity', { quantity: 1.5 }],
+    ['a negative value', { value: usd('-1.00') }],
+  ])('refuses %s', (_label, change) => {
+    const effect = { type: 'FREE_GIFT' as const, sku: 'TOTE', quantity: 1, ...change };
+    expect(() => run([{ ...gift('G', 1, 'TOTE'), effect }])).toThrow(DomainValidationError);
+  });
+
+  describe('with BEST_DEAL', () => {
+    const G = { exclusivityGroup: 'G' };
+    const best = (rules: PromoRule[]) => run(rules, cart('80.00'), { selection: 'BEST_DEAL' });
+
+    it('weighs the stated value against a discount, without adding it to the savings', () => {
+      const tenOff = percentOff('TEN', 1, '10', G); // saves 8.00
+      const won = best([tenOff, gift('TOTE', 2, 'TOTE', G, '25.00')]);
+      expect(won.appliedRuleIds).toEqual(['TOTE']);
+      expect(won.totalDiscount.amount).toBe('0.00');
+      expect(won.auditTrail.find(({ action }) => action === 'SELECT')?.detail).toContain('counting gifts');
+
+      expect(best([tenOff, gift('TOTE', 2, 'TOTE', G, '7.99')]).appliedRuleIds).toEqual(['TEN']);
+    });
+
+    it('multiplies the stated value by the quantity', () => {
+      const mugs: PromoRule = {
+        id: 'MUGS', name: 'MUGS', priority: 2, stackable: true, ...G,
+        effect: { type: 'FREE_GIFT', sku: 'MUG', quantity: 3, value: usd('3.00') },
+      };
+      expect(best([percentOff('TEN', 1, '10', G), mugs]).appliedRuleIds).toEqual(['MUGS']);
+    });
+
+    it.each([
+      ['in the same group', G],
+      ['that does not stack', { stackable: false }],
+    ])('never lets a gift without a value %s beat a discount', (_label, extra) => {
+      const result = best([gift('TOTE', 1, 'TOTE', extra), percentOff('TEN', 2, '10', G)]);
+      expect(result.appliedRuleIds).toEqual(['TEN']);
+      expect(result.rejectedPromos).toEqual([
+        expect.objectContaining({ ruleId: 'TOTE', reason: 'EXCLUSIVITY_CONFLICT', conflictingRuleId: 'TEN' }),
+      ]);
+    });
+
+    it('keeps a gift without a value that competes with nothing', () => {
+      const result = best([percentOff('FIVE', 1, '5', G), percentOff('TEN', 2, '10', G), gift('TOTE', 3, 'TOTE')]);
+      expect(result.appliedRuleIds).toEqual(['TEN', 'TOTE']);
+    });
+  });
+
+  it('shows a changed gift in a diff, even under the same rule id', () => {
+    const { rules: _rules, ...base } = makeBaseInput({ items: cart('80.00') });
+    const tote = gift('G', 1, 'TOTE');
+    const comparison = diff(base, [tote], [gift('G', 1, 'MUG')]);
+    expect(comparison.isMatch).toBe(false);
+    expect(comparison.giftDeltas).toEqual([
+      { sku: 'MUG', legacyQuantity: 0, candidateQuantity: 1 },
+      { sku: 'TOTE', legacyQuantity: 1, candidateQuantity: 0 },
+    ]);
+    const same = diff(base, [tote], [tote]);
+    expect(same.isMatch).toBe(true);
+    expect(same.giftDeltas).toEqual([]);
+  });
+});
+
 describe('best-deal selection', () => {
   const usd = (amount: string) => ({ amount, currency: 'USD' as const });
   const percentOff = (id: string, priority: number, percent: string, extra: Partial<PromoRule> = {}): PromoRule => ({
@@ -1638,6 +1789,7 @@ describe('best-deal selection', () => {
           { type: 'FIXED_OFF_ORDER', amount: usd(String(random(40))) },
           { type: 'PERCENT_OFF_SKU', targetSkus: [sku()], percent: String(random(101)) },
           { type: 'FREE_SHIPPING' },
+          { type: 'FREE_GIFT', sku: 'GIFT', quantity: 1, value: usd(String(random(30))) },
           { type: 'FIXED_OFF_SHIPPING', amount: usd(String(random(12))) },
           { type: 'PERCENT_OFF_SHIPPING', percent: String(random(101)), maxDiscount: usd(String(1 + random(9))) },
           { type: 'FIXED_OFF_SKU', targetSkus: [sku()], amount: usd(String(random(20))) },
@@ -1675,13 +1827,20 @@ describe('best-deal selection', () => {
         };
       });
 
+      const saving = ({ totalDiscount, appliedRuleIds }: ReturnType<typeof calculate>) =>
+        rules.reduce(
+          (sum, { id, effect }) =>
+            effect.type === 'FREE_GIFT' && appliedRuleIds.includes(id) ? sum.plus(effect.value!.amount) : sum,
+          new Decimal(totalDiscount.amount),
+        ).toNumber();
+
       let largest = 0;
       for (let mask = 0; mask < 1 << rules.length; mask += 1) {
         const subset = rules.filter((_, i) => (mask >> i) & 1);
-        const total = Number(calculate(makeBaseInput({ items, rules: subset })).totalDiscount.amount);
+        const total = saving(calculate(makeBaseInput({ items, rules: subset })));
         largest = Math.max(largest, total);
       }
-      expect(Number(bestDeal(rules, { items }).totalDiscount.amount), `round ${round}`).toBe(largest);
+      expect(saving(bestDeal(rules, { items })), `round ${round}`).toBe(largest);
     }
   });
 });

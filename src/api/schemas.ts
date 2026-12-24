@@ -111,6 +111,13 @@ export const PromoEffectSchema = z.discriminatedUnion('type', [
     percent: PercentSchema,
     maxDiscount: MoneySchema.optional(),
   }),
+  // Strict, so a misspelled value is an error instead of a gift that BEST_DEAL counts as worthless
+  z.strictObject({
+    type: z.literal('FREE_GIFT'),
+    sku: z.string().min(1),
+    quantity: z.number().int().positive(),
+    value: MoneySchema.optional(),
+  }),
 ]);
 
 // Strict, so a misspelled field is an error instead of silently changing which items match
@@ -234,6 +241,12 @@ export const LineItemAdjustmentSchema = z.object({
   appliedRuleIds: z.array(z.string()).readonly(),
 });
 
+export const EarnedGiftSchema = z.object({
+  ruleId: z.string(),
+  sku: z.string(),
+  quantity: z.number().int().positive(),
+});
+
 export const PromoEvaluationResultSchema = z.object({
   evaluationId: z.string(),
   market: z.string(),
@@ -248,6 +261,7 @@ export const PromoEvaluationResultSchema = z.object({
   finalShipping: MoneySchema,
   grandTotal: MoneySchema,
   lineItems: z.array(LineItemAdjustmentSchema).readonly(),
+  earnedGifts: z.array(EarnedGiftSchema).readonly(),
   appliedRuleIds: z.array(z.string()).readonly(),
   rejectedPromos: z.array(RejectedPromoSchema).readonly(),
   auditTrail: z.array(AuditEntrySchema).readonly(),
@@ -260,6 +274,12 @@ export const LineItemDiffDeltaSchema = z.object({
   delta: SignedMoneySchema,
 });
 
+export const GiftDeltaSchema = z.object({
+  sku: z.string(),
+  legacyQuantity: z.number().int().nonnegative(),
+  candidateQuantity: z.number().int().nonnegative(),
+});
+
 export const PromoDiffResultSchema = z.object({
   legacyEvaluationId: z.string(),
   candidateEvaluationId: z.string(),
@@ -269,6 +289,7 @@ export const PromoDiffResultSchema = z.object({
   addedRuleIds: z.array(z.string()).readonly(),
   removedRuleIds: z.array(z.string()).readonly(),
   lineItemDeltas: z.array(LineItemDiffDeltaSchema).readonly(),
+  giftDeltas: z.array(GiftDeltaSchema).readonly(),
   legacyResult: PromoEvaluationResultSchema,
   candidateResult: PromoEvaluationResultSchema,
 });
