@@ -21,13 +21,13 @@ flowchart LR
 ### Zero-I/O Domain Boundary (`src/domain/`)
 Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No HTTP, database, filesystem (`fs`), environment reads, or wall-clock (`Date.now()`) calls exist in domain logic — evaluation time is passed explicitly via `asOf`.
 
-- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `ItemSelector`, `CustomerDetails`, `CustomerConditions`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
+- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `EarnedGift`, `GiftDelta`, `ItemSelector`, `CustomerDetails`, `CustomerConditions`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
 - **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic ASCII SKU ascending tie-breaking.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, [customer](#customer-conditions), currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
-  3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
-  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `BOGO_ANY`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`, `FIXED_OFF_SHIPPING`, `PERCENT_OFF_SHIPPING`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
+  3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount or gift never blocks a later one.
+  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `BOGO_ANY`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`, `FIXED_OFF_SHIPPING`, `PERCENT_OFF_SHIPPING`, `FREE_GIFT`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
   5. `ZERO_FLOOR_CLAMP` — Non-negative line/shipping floor enforcement and final audit summary.
 
 ### Targeting and excluding items
@@ -47,7 +47,7 @@ Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, an
 
 - Order discounts are calculated from, and spread over, the targeted items only.
 - `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, and `BOGO` still name their SKUs, and those SKUs must also be targeted. A BOGO needs both its buy and get items, and a bundle needs every item.
-- Shipping discounts apply to the whole shipping cost when the cart holds at least one targeted item.
+- Shipping discounts apply to the whole shipping cost when the cart holds at least one targeted item. A gift is earned the same way.
 - `minSubtotal` is still checked against the whole cart.
 - A rule that targets nothing in the cart is rejected with `NO_ELIGIBLE_ITEMS`. A selector with no values is a validation error.
 
@@ -194,15 +194,49 @@ A shopper gets the highest tier reached, and it covers every targeted item or un
 - `maxDiscount` is optional.
 - When shipping is already 0.00, the rule is rejected with `ZERO_DISCOUNT` and does not block another one.
 
+### Free gifts
+`FREE_GIFT` earns an item. This one is "spend $75, get a free tote":
+
+```json
+{
+  "id": "TOTE-75",
+  "name": "Free tote over $75",
+  "priority": 10,
+  "stackable": true,
+  "minSubtotal": { "amount": "75.00", "currency": "USD" },
+  "effect": {
+    "type": "FREE_GIFT",
+    "sku": "TOTE",
+    "quantity": 1,
+    "value": { "amount": "25.00", "currency": "USD" }
+  }
+}
+```
+
+The engine has no catalog or stock data, so it returns the gift, and your cart adds it:
+
+```json
+{ "earnedGifts": [{ "ruleId": "TOTE-75", "sku": "TOTE", "quantity": 1 }] }
+```
+
+- A gift changes no totals, discounts, or line items. Check stock before you add it.
+- Evaluate the cart again after each change, and remove the gift when `earnedGifts` no longer lists it.
+- Leave the gift out of `items` when you do, or send it at 0.00. At its normal price it would count toward the spend.
+- `minSubtotal` counts the whole cart before discounts, so a coupon never takes the gift away. Spend on one category cannot be the threshold.
+- `appliesTo` makes it "buy a bag, get a tote". The cart needs one targeted item with a price above 0.00, or the rule is rejected with `NO_ELIGIBLE_ITEMS`.
+- A rule gives its gift once per order, and several rules can each give one. For a better gift at a higher spend, put the rules in one `exclusivityGroup`, with the higher spend first in priority.
+- `value` is optional and is what one unit is worth. Only `BEST_DEAL` uses it, to weigh the gift against a discount. Without it, a gift never wins over a discount there.
+- `diff` lists gifts whose quantity changed in `giftDeltas`, and any change makes `isMatch` false.
+
 ### Choosing between conflicting rules
 The optional `selection` input decides which rules win when they cannot all apply. It works on both `evaluate` and `diff`, where it covers both rule sets.
 
 - `PRIORITY` (default): the first rule in priority order wins, even if a later one saves more.
-- `BEST_DEAL`: the combination with the largest total discount wins, counting items and shipping. It respects `exclusivityGroup`, `stackable: false`, and the limit of one BOGO or bundle per unit.
+- `BEST_DEAL`: the combination with the largest total discount wins, counting items, shipping, and the stated `value` of [gifts](#free-gifts). It respects `exclusivityGroup`, `stackable: false`, and the limit of one BOGO or bundle per unit.
 
 With `BEST_DEAL`, the chosen rules still apply in priority order, and a tie keeps the `PRIORITY` outcome. When the choice differs from priority order, the audit trail has a `SELECT` entry with both savings. Losing rules are rejected with `EXCLUSIVITY_CONFLICT` and the `conflictingRuleId` that beat them.
 
-An evaluation that would need to compare more than 256 combinations is a validation error (422). Combinations multiply across groups, so five groups of three competing rules make 243. Rules that give this cart no discount are not counted.
+An evaluation that would need to compare more than 256 combinations is a validation error (422). Combinations multiply across groups, so five groups of three competing rules make 243. Rules that give this cart no discount or gift are not counted.
 
 ### Fastify REST API (`src/api/`)
 - `GET /health` — Service health probe.
@@ -283,6 +317,7 @@ An evaluation that would need to compare more than 256 combinations is a validat
       "appliedRuleIds": ["FIXED-10"]
     }
   ],
+  "earnedGifts": [],
   "appliedRuleIds": ["FIXED-10"],
   "rejectedPromos": [],
   "auditTrail": [

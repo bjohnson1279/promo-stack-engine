@@ -334,6 +334,45 @@ describe('Fastify REST API routes', () => {
     });
   });
 
+  describe('free gifts', () => {
+    const usd = (amount: string) => ({ amount, currency: 'USD' });
+    const cart = {
+      market: 'US',
+      currency: 'USD',
+      asOf: '2026-06-15T12:00:00.000Z',
+      shippingCost: usd('0.00'),
+      items: [{ sku: 'A', quantity: 1, unitPrice: usd('80.00') }],
+    };
+    const rule = (effect: object) => ({
+      id: 'GIFT', name: 'gift', priority: 1, stackable: true, minSubtotal: usd('75.00'), effect,
+    });
+    const tote = { type: 'FREE_GIFT', sku: 'TOTE', quantity: 1, value: usd('25.00') };
+    const post = (path: string, payload: object) =>
+      app.inject({ method: 'POST', url: `/v1/promotions/${path}`, payload: { ...cart, ...payload } });
+
+    it('returns earned gifts from evaluate', async () => {
+      const res = await post('evaluate', { rules: [rule(tote)] });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().earnedGifts).toEqual([{ ruleId: 'GIFT', sku: 'TOTE', quantity: 1 }]);
+    });
+
+    it('returns gift changes from diff', async () => {
+      const res = await post('diff', { legacyRules: [], candidateRules: [rule(tote)] });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().giftDeltas).toEqual([{ sku: 'TOTE', legacyQuantity: 0, candidateQuantity: 1 }]);
+    });
+
+    it.each([
+      ['a missing SKU', { type: 'FREE_GIFT', quantity: 1 }],
+      ['a zero quantity', { ...tote, quantity: 0 }],
+      ['a misspelled value', { type: 'FREE_GIFT', sku: 'TOTE', quantity: 1, valeu: usd('25.00') }],
+    ])('returns 400 for %s', async (_label, effect) => {
+      const res = await post('evaluate', { rules: [rule(effect)] });
+      expect(res.statusCode).toBe(400);
+      expect(JSON.stringify(res.json().errors)).not.toContain('invalid_union');
+    });
+  });
+
   describe('customer conditions', () => {
     const usd = (amount: string) => ({ amount, currency: 'USD' });
     const base = {
