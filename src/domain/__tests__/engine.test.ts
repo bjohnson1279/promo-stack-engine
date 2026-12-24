@@ -5,6 +5,8 @@ import { prorateLargestRemainder } from '../prorate.js';
 import {
   DomainValidationError,
   type CartItem,
+  type CustomerConditions,
+  type CustomerDetails,
   type Money,
   type PromoEvaluationInput,
   type PromoRule,
@@ -1279,6 +1281,132 @@ describe('BOGO across a category', () => {
     ['a discount over 100%', { discountPercent: '101' }],
   ])('throws DomainValidationError for %s', (_label, effect) => {
     expect(() => run([shoe('A', '10.00', 3)], [anyShoes(effect)])).toThrow(DomainValidationError);
+  });
+});
+
+describe('customer conditions', () => {
+  function evaluate(customerConditions: CustomerConditions, customer?: CustomerDetails) {
+    return calculate(
+      makeBaseInput({
+        ...(customer !== undefined ? { customer } : {}),
+        rules: [
+          {
+            id: 'MEMBERS',
+            name: '10% off',
+            priority: 1,
+            stackable: true,
+            customerConditions,
+            effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+          },
+        ],
+      }),
+    );
+  }
+
+  it.each<[string, CustomerConditions, CustomerDetails]>([
+    ['a first order', { firstOrderOnly: true }, { isFirstOrder: true }],
+    ['any one of the listed segments', { segments: ['vip', 'staff'] }, { segments: ['news', 'staff'] }],
+    ['any one of the listed loyalty tiers', { loyaltyTiers: ['gold', 'platinum'] }, { loyaltyTier: 'gold' }],
+    [
+      'every kind of condition together',
+      { firstOrderOnly: true, segments: ['vip'], loyaltyTiers: ['gold'] },
+      { isFirstOrder: true, segments: ['vip'], loyaltyTier: 'gold' },
+    ],
+  ])('applies the rule for %s', (_label, conditions, customer) => {
+    const result = evaluate(conditions, customer);
+    expect(result.appliedRuleIds).toEqual(['MEMBERS']);
+    expect(result.totalItemDiscount.amount).toBe('3.00');
+  });
+
+  it.each<[string, CustomerConditions, CustomerDetails | undefined, string]>([
+    ['a repeat order', { firstOrderOnly: true }, { isFirstOrder: false }, 'first order'],
+    ['no matching segment', { segments: ['vip'] }, { segments: ['news'] }, 'segments [vip]'],
+    ['another loyalty tier', { loyaltyTiers: ['gold'] }, { loyaltyTier: 'silver' }, 'loyalty tiers [gold]'],
+    ['a value that differs only in case', { loyaltyTiers: ['gold'] }, { loyaltyTier: 'Gold' }, 'loyalty tiers [gold]'],
+    ['no customer details', { firstOrderOnly: true }, undefined, 'first order'],
+    ['details that leave out the one needed', { loyaltyTiers: ['gold'] }, { isFirstOrder: true }, 'loyalty tiers [gold]'],
+    [
+      'only some of the conditions met',
+      { segments: ['vip'], loyaltyTiers: ['gold'] },
+      { segments: ['vip'], loyaltyTier: 'silver' },
+      'loyalty tiers [gold]',
+    ],
+  ])('rejects the rule for %s, naming the unmet condition', (_label, conditions, customer, condition) => {
+    const result = evaluate(conditions, customer);
+    expect(result.appliedRuleIds).toEqual([]);
+    expect(result.rejectedPromos).toEqual([
+      {
+        ruleId: 'MEMBERS',
+        reason: 'CUSTOMER_NOT_ELIGIBLE',
+        detail: expect.stringContaining(condition),
+      },
+    ]);
+  });
+
+  it.each(['PRIORITY', 'BEST_DEAL'] as const)(
+    'never lets a rule the customer cannot use block another one (%s)',
+    (selection) => {
+      const result = calculate(
+        makeBaseInput({
+          selection,
+          customer: { loyaltyTier: 'silver' },
+          rules: [
+            {
+              id: 'GOLD-50',
+              name: '50% off for gold',
+              priority: 1,
+              stackable: false,
+              customerConditions: { loyaltyTiers: ['gold'] },
+              effect: { type: 'PERCENT_OFF_ORDER', percent: '50' },
+            },
+            {
+              id: 'ALL-10',
+              name: '10% off',
+              priority: 2,
+              stackable: true,
+              effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+            },
+          ],
+        }),
+      );
+      expect(result.appliedRuleIds).toEqual(['ALL-10']);
+    },
+  );
+
+  it('covers the customer details in evaluationId, whatever the segment order', () => {
+    const id = (customer?: CustomerDetails) =>
+      calculate(makeBaseInput(customer !== undefined ? { customer } : {})).evaluationId;
+
+    expect(id({ segments: ['a', 'b'] })).toBe(id({ segments: ['b', 'a', 'b'] }));
+    expect(id({ segments: ['a'] })).not.toBe(id({ segments: ['b'] }));
+    expect(id({ loyaltyTier: 'gold' })).not.toBe(id());
+    expect(id({ isFirstOrder: false })).not.toBe(id({ isFirstOrder: true }));
+    // Nothing known about the customer is the same as sending no customer
+    expect(id({ segments: [] })).toBe(id());
+  });
+
+  it.each<[string, CustomerConditions]>([
+    ['no conditions', {}],
+    ['only empty lists', { segments: [], loyaltyTiers: [] }],
+    ['an empty list next to another condition', { firstOrderOnly: true, segments: [] }],
+    ['a blank value', { segments: [' '] }],
+  ])('refuses %s', (_label, conditions) => {
+    expect(() => evaluate(conditions, { isFirstOrder: true })).toThrow(DomainValidationError);
+  });
+
+  it('applies the same customer to both rule sets of a diff', () => {
+    const rule = (id: string, loyaltyTier: string): PromoRule => ({
+      id,
+      name: id,
+      priority: 1,
+      stackable: true,
+      customerConditions: { loyaltyTiers: [loyaltyTier] },
+      effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+    });
+    const { rules: _rules, ...base } = makeBaseInput({ customer: { loyaltyTier: 'gold' } });
+    const result = diff(base, [rule('SILVER', 'silver')], [rule('GOLD', 'gold')]);
+    expect(result.addedRuleIds).toEqual(['GOLD']);
+    expect(result.legacyResult.appliedRuleIds).toEqual([]);
   });
 });
 

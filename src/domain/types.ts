@@ -106,6 +106,25 @@ export interface ItemSelector {
   readonly tags?: readonly string[];
 }
 
+/** What the caller knows about the shopper. The engine looks nothing up, so a missing detail meets no condition. */
+export interface CustomerDetails {
+  /** Whether this cart would be the customer's first order. */
+  readonly isFirstOrder?: boolean;
+  readonly segments?: readonly string[];
+  readonly loyaltyTier?: string;
+}
+
+/**
+ * Who can use a rule. Every condition that is set must be met, and a list is met
+ * by any one of its values. Matching is exact. At least one condition is required.
+ */
+export interface CustomerConditions {
+  readonly firstOrderOnly?: true;
+  readonly segments?: readonly string[];
+  /** Tiers have no order here, so list every tier that qualifies. */
+  readonly loyaltyTiers?: readonly string[];
+}
+
 export interface PromoRule {
   readonly id: string;
   /** When set, the rule applies only if the evaluation input includes this code. */
@@ -116,6 +135,8 @@ export interface PromoRule {
   readonly startsAt?: string;
   readonly endsAt?: string;
   readonly minSubtotal?: Money;
+  /** Limits the rule to matching customers. Omitted means everyone. */
+  readonly customerConditions?: CustomerConditions;
   readonly exclusivityGroup?: ExclusivityGroup;
   readonly stackable: boolean;
   /** Limits the rule to matching cart items. Omitted means every item. */
@@ -129,6 +150,7 @@ export type RejectionReason =
   | 'MARKET_MISMATCH'
   | 'NOT_ACTIVE'
   | 'CODE_NOT_PROVIDED'
+  | 'CUSTOMER_NOT_ELIGIBLE'
   | 'MIN_SUBTOTAL_NOT_MET'
   | 'CURRENCY_MISMATCH'
   | 'EXCLUSIVITY_CONFLICT'
@@ -183,6 +205,7 @@ export interface PromoEvaluationInput {
   readonly shippingCost: Money;
   /** Coupon codes the shopper entered. Matching ignores case and surrounding whitespace. */
   readonly codes?: readonly string[];
+  readonly customer?: CustomerDetails;
   /** Defaults to PRIORITY. */
   readonly selection?: PromoSelection;
   readonly rules: readonly PromoRule[];

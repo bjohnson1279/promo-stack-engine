@@ -7,6 +7,8 @@ export {
   type BundleItem,
   type CartItem,
   type CurrencyCode,
+  type CustomerConditions,
+  type CustomerDetails,
   type ExclusivityGroup,
   type ItemSelector,
   type LineItemAdjustment,

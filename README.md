@@ -21,10 +21,10 @@ flowchart LR
 ### Zero-I/O Domain Boundary (`src/domain/`)
 Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No HTTP, database, filesystem (`fs`), environment reads, or wall-clock (`Date.now()`) calls exist in domain logic — evaluation time is passed explicitly via `asOf`.
 
-- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
+- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `ItemSelector`, `CustomerDetails`, `CustomerConditions`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
 - **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic ASCII SKU ascending tie-breaking.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
-  1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
+  1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, [customer](#customer-conditions), currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
   3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
   4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `BOGO_ANY`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
@@ -50,6 +50,38 @@ Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, an
 - `FREE_SHIPPING` covers all shipping when the cart holds at least one targeted item.
 - `minSubtotal` is still checked against the whole cart.
 - A rule that targets nothing in the cart is rejected with `NO_ELIGIBLE_ITEMS`. A selector with no values is a validation error.
+
+### Customer conditions
+A rule can set `customerConditions` to limit who gets it. This one gives gold and platinum members 15% off:
+
+```json
+{
+  "id": "GOLD-15",
+  "name": "15% off for gold members and up",
+  "priority": 10,
+  "stackable": true,
+  "customerConditions": { "loyaltyTiers": ["gold", "platinum"] },
+  "effect": { "type": "PERCENT_OFF_ORDER", "percent": "15" }
+}
+```
+
+The engine looks nothing up, so the caller sends what it knows about the customer next to the cart, on both `evaluate` and `diff`:
+
+```json
+{ "customer": { "isFirstOrder": false, "segments": ["vip"], "loyaltyTier": "gold" } }
+```
+
+| Condition on the rule | Met when |
+| --- | --- |
+| `firstOrderOnly: true` | `isFirstOrder` is `true` |
+| `segments` | The customer is in any one of the listed segments |
+| `loyaltyTiers` | `loyaltyTier` is any one of the listed tiers |
+
+- A rule with several conditions needs all of them, such as a first order *and* the `vip` segment.
+- A detail that the caller leaves out does not meet its condition, so a guest checkout with no `customer` gets no customer-only offers.
+- Matching is exact and case-sensitive. Tiers have no order, so "gold and up" lists each tier.
+- A customer who does not qualify gets `CUSTOMER_NOT_ELIGIBLE`, and the rule never blocks another one.
+- The engine trusts these details, so set them on your server and not from the shopper's browser. Fields other than these three are refused, which keeps names and emails out.
 
 ### Fixed amount off an item
 `FIXED_OFF_SKU` takes an amount off every unit of the listed SKUs, so $5.00 off three units is $15.00:
