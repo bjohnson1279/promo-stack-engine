@@ -239,6 +239,51 @@ describe('Fastify REST API routes', () => {
     });
   });
 
+  describe('tiered discounts', () => {
+    const usd = (amount: string) => ({ amount, currency: 'USD' });
+    const evaluate = (effect: object, quantity = 10) =>
+      app.inject({
+        method: 'POST',
+        url: '/v1/promotions/evaluate',
+        payload: {
+          market: 'US',
+          currency: 'USD',
+          asOf: '2026-06-15T12:00:00.000Z',
+          shippingCost: usd('0.00'),
+          items: [{ sku: 'A', quantity, unitPrice: usd('10.00') }],
+          rules: [{ id: 'TIERS', name: 'tiers', priority: 1, stackable: true, effect }],
+        },
+      });
+
+    it.each([
+      ['spend tiers', { type: 'TIERED_SPEND', tiers: [{ minSubtotal: usd('50.00'), percent: '10' }] }, '90.00'],
+      ['percentage price breaks', { type: 'TIERED_QUANTITY', tiers: [{ minQuantity: 10, percent: '25' }] }, '75.00'],
+      ['unit price breaks', { type: 'TIERED_QUANTITY', tiers: [{ minQuantity: 10, unitPrice: usd('8.00') }] }, '80.00'],
+    ])('applies %s', async (_label, effect, total) => {
+      const res = await evaluate(effect);
+      expect(res.statusCode).toBe(200);
+      expect(res.json().grandTotal.amount).toBe(total);
+    });
+
+    it('returns TIER_NOT_REACHED below the first tier', async () => {
+      const res = await evaluate({ type: 'TIERED_QUANTITY', tiers: [{ minQuantity: 10, percent: '25' }] }, 9);
+      expect(res.statusCode).toBe(200);
+      expect(res.json().rejectedPromos[0].reason).toBe('TIER_NOT_REACHED');
+    });
+
+    it.each([
+      ['no tiers', { type: 'TIERED_SPEND', tiers: [] }],
+      ['a tier with both a percentage and a price', {
+        type: 'TIERED_QUANTITY', tiers: [{ minQuantity: 1, percent: '10', unitPrice: usd('8.00') }],
+      }],
+      ['a misspelled tier field', {
+        type: 'TIERED_SPEND', tiers: [{ minSubtotal: usd('1.00'), percent: '10', maxDiscout: usd('5.00') }],
+      }],
+    ])('returns 400 for %s', async (_label, effect) => {
+      expect((await evaluate(effect)).statusCode).toBe(400);
+    });
+  });
+
   it('POST /v1/promotions/diff returns shadow-validation diff result', async () => {
     const res = await app.inject({
       method: 'POST',

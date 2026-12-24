@@ -13,6 +13,16 @@ export interface CartItem {
   readonly tags?: readonly string[];
 }
 
+export interface SpendTier {
+  readonly minSubtotal: Money;
+  readonly percent: string;
+}
+
+/** Sets either a percentage off or a new unit price. */
+export type QuantityTier =
+  | { readonly minQuantity: number; readonly percent: string; readonly unitPrice?: never }
+  | { readonly minQuantity: number; readonly unitPrice: Money; readonly percent?: never };
+
 export type PromoEffect =
   | {
       readonly type: 'PERCENT_OFF_ORDER';
@@ -36,6 +46,18 @@ export type PromoEffect =
       readonly getSku: string;
       readonly getQuantity: number;
       readonly discountPercent?: string;
+    }
+  | {
+      /** The highest tier reached by the rule's items, at their original prices, applies to all of them. */
+      readonly type: 'TIERED_SPEND';
+      /** In ascending threshold order. */
+      readonly tiers: readonly SpendTier[];
+    }
+  | {
+      /** Each SKU is counted on its own, and the highest tier it reaches applies to all its units. */
+      readonly type: 'TIERED_QUANTITY';
+      /** In ascending threshold order. */
+      readonly tiers: readonly QuantityTier[];
     }
   | {
       readonly type: 'FREE_SHIPPING';
@@ -77,6 +99,7 @@ export type RejectionReason =
   | 'CURRENCY_MISMATCH'
   | 'EXCLUSIVITY_CONFLICT'
   | 'NO_ELIGIBLE_ITEMS'
+  | 'TIER_NOT_REACHED'
   | 'ZERO_DISCOUNT';
 
 export interface RejectedPromo {
