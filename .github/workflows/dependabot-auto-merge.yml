@@ -19,6 +19,11 @@ jobs:
     name: Verify & Auto-Merge Dependabot PRs
     runs-on: ubuntu-latest
     if: github.actor == 'dependabot[bot]'
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:3.3.2
+        ports:
+          - 8000:8000
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
@@ -50,11 +55,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         if: steps.eligibility.outputs.eligible == 'true'
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
@@ -72,6 +77,13 @@ jobs:
       - name: Build distribution bundle
         if: steps.eligibility.outputs.eligible == 'true'
         run: npm run build
+
+      - name: Verify the promo service
+        if: steps.eligibility.outputs.eligible == 'true'
+        run: |
+          npm run typecheck -w service
+          npm test -w service
+          npm run build -w service
 
       - name: Approve and enable auto-merge (squash)
         if: steps.eligibility.outputs.eligible == 'true'

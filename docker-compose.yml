@@ -34,3 +34,10 @@ services:
       - .:/app
       - /app/node_modules
     command: sh -c "npm ci && npm run typecheck && npm test"
+
+  # Local database for the promo service in service/
+  dynamodb:
+    image: amazon/dynamodb-local:3.3.2
+    profiles: ["service"]
+    ports:
+      - "127.0.0.1:8000:8000"

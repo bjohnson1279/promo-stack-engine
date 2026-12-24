@@ -1,5 +1,6 @@
 node_modules
 dist
+service
 coverage
 .git
 .github
