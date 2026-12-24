@@ -3,6 +3,7 @@
  * as one fixed user, so it listens on 127.0.0.1 only and refuses a real AWS endpoint.
  */
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { ROUTES } from './access.js';
 import { buildApp, buildServices } from './app.js';
 import { createLocalTables } from './tables.js';
 
@@ -22,7 +23,7 @@ await createLocalTables(client, tables);
 const app = await buildApp({
   client,
   tables,
-  identify: () => ({ storeId: 'dev', actor: 'local-developer' }),
+  identify: () => ({ storeId: 'dev', actor: 'local-developer', permissions: Object.values(ROUTES) }),
   logger: true,
 });
 

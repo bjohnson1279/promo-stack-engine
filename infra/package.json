@@ -1,0 +1,23 @@
+{
+  "name": "promo-infra",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AWS CDK setup for the promo service.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "synth": "cdk synth --quiet --strict"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.1152.0",
+    "esbuild": "^0.28.2"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.279.0",
+    "constructs": "^10.8.1"
+  }
+}
