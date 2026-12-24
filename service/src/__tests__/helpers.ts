@@ -7,11 +7,12 @@ import { createLocalTables, keys } from '../tables.js';
 
 export const NOW = '2026-06-15T12:00:00.000Z';
 export const tables = { rules: 'test-promo-rules', usage: 'test-promo-usage' };
-export const client = new DynamoDBClient({
+export const connection = {
   endpoint: process.env['DYNAMODB_ENDPOINT'] ?? 'http://127.0.0.1:8000',
   region: 'local',
   credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
-});
+};
+export const client = new DynamoDBClient(connection);
 export const db = DynamoDBDocumentClient.from(client);
 
 export const usd = (amount: string) => ({ amount, currency: 'USD' });
@@ -37,7 +38,7 @@ export interface Harness {
   get(path: string): Promise<{ status: number; body: any }>;
   /** Creates a rule and puts it live. */
   live(rule: { id: string }, limits?: object): Promise<any>;
-  /** Stands in for the holds of the next build step, which will take uses. */
+  /** Moves the counters directly, as if other checkouts had taken this much. */
   take(ruleId: string, changes: { uses?: number; cents?: number }): Promise<void>;
   setCustomerUses(customerId: string, ruleId: string, used: number): Promise<void>;
 }

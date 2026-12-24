@@ -13,15 +13,25 @@ export interface RuleTotal {
   readonly budgetLeft: Budget;
 }
 
+/** Only the counters that a limit still uses. A counter stays behind when its limit is dropped. */
+export function leftOfLimits({ usesLeft, budgetLeft }: RuleTotal, limits: Limits | undefined): RuleTotal {
+  return {
+    ...(limits?.totalUses !== undefined && usesLeft !== undefined ? { usesLeft } : {}),
+    budgetLeft: Object.fromEntries(
+      Object.entries(budgetLeft).filter(([currency]) => limits?.budget?.[currency as CurrencyCode] !== undefined),
+    ),
+  };
+}
+
 export class UsageStore {
   constructor(
     private readonly db: DynamoDBDocumentClient,
     private readonly tables: TableNames,
   ) {}
 
-  async getTotal(storeId: string, ruleId: string): Promise<RuleTotal> {
+  async getTotal(storeId: string, ruleId: string, ConsistentRead = false): Promise<RuleTotal> {
     const { Item: item = {} } = await this.db.send(
-      new GetCommand({ TableName: this.tables.usage, Key: keys.ruleTotal(storeId, ruleId) }),
+      new GetCommand({ TableName: this.tables.usage, Key: keys.ruleTotal(storeId, ruleId), ConsistentRead }),
     );
     const budgetLeft: Budget = {};
     for (const currency of CURRENCIES) {
@@ -36,55 +46,64 @@ export class UsageStore {
     };
   }
 
-  async getCustomerUses(storeId: string, customerId: string, ruleId: string): Promise<number> {
+  async getCustomerUses(
+    storeId: string,
+    customerId: string,
+    ruleId: string,
+    ConsistentRead = false,
+  ): Promise<number> {
     const { Item: item } = await this.db.send(
-      new GetCommand({ TableName: this.tables.usage, Key: keys.customerUse(storeId, customerId, ruleId) }),
+      new GetCommand({
+        TableName: this.tables.usage,
+        Key: keys.customerUse(storeId, customerId, ruleId),
+        ConsistentRead,
+      }),
     );
     return (item?.['used'] as number | undefined) ?? 0;
   }
 }
 
+/** The total each counter was last set up for. A counter outlives its limit, so this does too. */
+export interface CountedLimits {
+  readonly totalUses?: number;
+  readonly budget?: Budget;
+}
+
 /**
- * The update that moves a rule's counters from one published set of limits to the next.
+ * The update that moves a rule's counters to a newly published set of limits.
+ *
  * It adds the difference to what is left instead of overwriting it, so uses taken while
- * the publish runs are kept. A new limit starts full, and a dropped one is removed.
+ * the publish runs are kept. A counter whose limit is dropped stays as it is, and goes on
+ * from there if the limit returns. Were it to start again, a checkout from before the
+ * change could give back a use that the new count never took.
  */
-export function limitChange(from: Limits | undefined, to: Limits | undefined) {
+export function limitChange(counted: CountedLimits, limits: Limits | undefined) {
   const counters = [
-    { name: 'usesLeft', before: from?.totalUses, after: to?.totalUses },
+    { name: 'usesLeft', before: counted.totalUses, after: limits?.totalUses },
     ...CURRENCIES.map((currency) => ({
       name: budgetAttribute(currency),
-      before: from?.budget?.[currency],
-      after: to?.budget?.[currency],
+      before: counted.budget?.[currency],
+      after: limits?.budget?.[currency],
     })),
   ];
-  const set: string[] = [];
-  const add: string[] = [];
-  const remove: string[] = [];
-  const values: Record<string, number> = {};
-  for (const { name, before, after } of counters) {
-    if (after === undefined) {
-      if (before !== undefined) {
-        remove.push(name);
-      }
-    } else if (before === undefined) {
-      set.push(`${name} = :${name}`);
-      values[`:${name}`] = after;
-    } else if (after !== before) {
-      add.push(`${name} :${name}`);
-      values[`:${name}`] = after - before;
-    }
-  }
-  const clauses = [
-    ...(set.length > 0 ? [`SET ${set.join(', ')}`] : []),
-    ...(add.length > 0 ? [`ADD ${add.join(', ')}`] : []),
-    ...(remove.length > 0 ? [`REMOVE ${remove.join(', ')}`] : []),
-  ];
-  if (clauses.length === 0) {
-    return undefined;
-  }
+  const changes = counters.flatMap(({ name, before = 0, after = before }) =>
+    after === before ? [] : [{ name, change: after - before }],
+  );
+  const next: CountedLimits = {
+    ...counted,
+    ...(limits?.totalUses !== undefined ? { totalUses: limits.totalUses } : {}),
+    budget: { ...counted.budget, ...limits?.budget },
+  };
   return {
-    UpdateExpression: clauses.join(' '),
-    ...(Object.keys(values).length > 0 ? { ExpressionAttributeValues: values } : {}),
+    counted: next,
+    ...(changes.length > 0
+      ? {
+          update: {
+            // ADD treats a missing counter as zero, so this also sets up a new one
+            UpdateExpression: `ADD ${changes.map(({ name }) => `${name} :${name}`).join(', ')}`,
+            ExpressionAttributeValues: Object.fromEntries(changes.map(({ name, change }) => [`:${name}`, change])),
+          },
+        }
+      : {}),
   };
 }

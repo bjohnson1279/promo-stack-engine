@@ -1,8 +1,8 @@
 # Promo service
 
-Stores promo rules, publishes them, and prices carts with [`promo-stack-engine`](../README.md) within usage limits and budgets.
+Stores promo rules, publishes them, prices carts with [`promo-stack-engine`](../README.md), and enforces usage limits and budgets at checkout.
 
-**Not ready to deploy.** Quotes check limits, but nothing takes a use yet, and callers are not authenticated. Holding uses at checkout, sign-in, and the AWS setup are later steps.
+**Not ready to deploy.** Callers are not authenticated yet, and there is no AWS setup. Both are later steps.
 
 ## Run it locally
 
@@ -30,6 +30,9 @@ The dev server treats every request as one fixed user. It listens on 127.0.0.1 o
 | `POST /v1/rules/{id}/publish` | Puts the latest version live, or a paused rule live again |
 | `POST /v1/rules/{id}/pause` | Takes a rule off |
 | `POST /v1/quotes` | Prices a cart and counts nothing |
+| `PUT /v1/checkouts/{id}/hold` | Takes the uses and budget a cart needs, for 15 minutes |
+| `POST /v1/checkouts/{id}/confirm` | Keeps them for good |
+| `POST /v1/checkouts/{id}/release` | Gives them back |
 
 Errors are RFC 7807 problems, the same as the engine's.
 
@@ -55,7 +58,7 @@ Errors are RFC 7807 problems, the same as the engine's.
 - A budget is charged for the discount and the stated `value` of a gift. A gift rule with a budget must set `value`.
 - `PUT` and `publish` take the `revision` you last read, and answer 409 if the rule has changed since. `pause` does not, so stopping an offer never fails over someone else's edit.
 - Publishing a changed limit adds the difference to what is left. Pausing and publishing again does not refill it.
-- A limit that is removed and later added starts full again.
+- A limit that is removed and later added goes on from its old count. It does not start full again.
 
 ### Quotes
 
@@ -84,13 +87,59 @@ The answer is the engine's result without `auditTrail`, plus `unavailable`. That
 
 Without that rule, the cart is priced again, so an offer that it had blocked can apply. `rejectedPromos` leaves out coupons whose code was not entered, and offers for another market or time.
 
+### Checkouts
+
+You choose the checkout ID. Use one per order.
+
+1. **Hold** before you authorize the payment. Send the quote's cart, plus `expected`: the total and gifts the shopper agreed to.
+2. **Authorize** the payment.
+3. **Confirm**, and capture the payment only if that succeeds.
+4. **Release** if the payment is declined or the order is cancelled, before or after confirming. Do not release for a partial refund.
+
+```json
+{
+  "market": "US",
+  "currency": "USD",
+  "shippingCost": { "amount": "0.00", "currency": "USD" },
+  "items": [{ "sku": "SKU-A", "quantity": 1, "unitPrice": { "amount": "100.00", "currency": "USD" } }],
+  "codes": ["WELCOME10"],
+  "customer": { "id": "cust_123" },
+  "expected": { "grandTotal": { "amount": "90.00", "currency": "USD" }, "earnedGifts": [] }
+}
+```
+
+The answer has `status`, `expiresAt`, the `quote`, and a `revision`. Send that back to confirm or release: `{ "revision": 1 }`.
+
+- Every call is safe to repeat. The same hold request returns the same hold, and a second confirm or release changes nothing.
+- Holding a changed cart replaces the hold and takes only the difference. Its `revision` changes too, so a late confirm for the old cart fails.
+- To quote a cart whose checkout already has a hold, send `checkoutId` with the quote. Otherwise its own hold counts against it.
+- A held price stands, even if the rule is paused or changed before you confirm.
+- A hold that runs out gives its uses back. Confirming after that takes them again, but only at the same total and gifts.
+- A cart can have up to 300 lines in a hold.
+
+| Error | Meaning |
+| --- | --- |
+| 409 `PRICE_CHANGED` | The cart no longer comes to `expected`. The new price is in `quote`, and a used up offer is in `quote.unavailable`. Show it, then hold again |
+| 409 `HOLD_EXPIRED` | The hold ran out and the cart now costs something else. The new price is in `quote` |
+| 409 `HOLD_CHANGED` | The `revision` is from an older hold |
+| 409 `CHECKOUT_CONFIRMED`, `CHECKOUT_RELEASED` | The checkout is already past that step |
+| 404 `CHECKOUT_NOT_FOUND` | There is no hold for this ID |
+| 503 `BUSY` | Too many checkouts are changing the same offer. Send the same request again |
+
 ## How it fits together
 
 - `definition.ts`: what a stored rule may contain
 - `rule-store.ts`: drafts, versions, publishing, and the cache of live rules
 - `usage-store.ts`: the counters
 - `quote.ts`: pricing within the limits, with no database code
+- `checkout.ts`: hold, confirm, release, and expiry
 - `app.ts`: the HTTP routes. `identify` works out who is calling, and has no default
 - `tables.ts`: table names and keys. Every key starts with the store, so stores never see each other's data
 
 Publishing writes the rule, its counters, and a version marker in one DynamoDB transaction. Each quote reads the marker and reloads the rules only when it has moved, so a publish or pause reaches the next quote.
+
+A checkout, its counters, and a history row change in one transaction too, and the write that takes a use checks that there is one left. Two checkouts can never both take the last use.
+
+`expireHolds()` gives back the holds that ran out, across all stores. The dev server runs it every minute. A deployment needs a schedule for it.
+
+Not built yet: a check that the counters match the history, and removal of old checkouts.

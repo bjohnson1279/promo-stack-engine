@@ -61,7 +61,7 @@ export function visibleRejections(
   });
 }
 
-const toCents = (amount: string): number => Math.round(Number(amount) * 100);
+export const toCents = (amount: string): number => Math.round(Number(amount) * 100);
 
 /** What a rule costs its budget: the money it took off, plus the stated value of its gift. */
 export function budgetCost({ discount, giftValue }: RuleDiscount): number {
