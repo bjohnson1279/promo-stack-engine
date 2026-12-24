@@ -27,7 +27,7 @@ Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, [customer](#customer-conditions), currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
   3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
-  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `BOGO_ANY`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
+  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `BOGO_ANY`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`, `FIXED_OFF_SHIPPING`, `PERCENT_OFF_SHIPPING`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
   5. `ZERO_FLOOR_CLAMP` — Non-negative line/shipping floor enforcement and final audit summary.
 
 ### Targeting and excluding items
@@ -47,7 +47,7 @@ Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, an
 
 - Order discounts are calculated from, and spread over, the targeted items only.
 - `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, and `BOGO` still name their SKUs, and those SKUs must also be targeted. A BOGO needs both its buy and get items, and a bundle needs every item.
-- `FREE_SHIPPING` covers all shipping when the cart holds at least one targeted item.
+- Shipping discounts apply to the whole shipping cost when the cart holds at least one targeted item.
 - `minSubtotal` is still checked against the whole cart.
 - A rule that targets nothing in the cart is rejected with `NO_ELIGIBLE_ITEMS`. A selector with no values is a validation error.
 
@@ -173,6 +173,26 @@ A shopper gets the highest tier reached, and it covers every targeted item or un
 - Quantity is counted per SKU. Units of different SKUs do not add up to reach a tier.
 - A `unitPrice` tier stacks like the matching percentage off: $8.00 on a $10.00 item, combined with 10% off, is $7.20 in either order. It never raises a price.
 - A rule whose first tier is not reached is rejected with `TIER_NOT_REACHED`.
+
+### Shipping discounts
+`FREE_SHIPPING` removes the whole shipping cost. `FIXED_OFF_SHIPPING` and `PERCENT_OFF_SHIPPING` remove part of it. These are "$5 off shipping" and "half off shipping, up to $10":
+
+```json
+{ "type": "FIXED_OFF_SHIPPING", "amount": { "amount": "5.00", "currency": "USD" } }
+```
+
+```json
+{
+  "type": "PERCENT_OFF_SHIPPING",
+  "percent": "50",
+  "maxDiscount": { "amount": "10.00", "currency": "USD" }
+}
+```
+
+- Shipping never goes below zero, and the excess does not move to the items: $5.00 off $3.50 shipping saves $3.50.
+- Shipping discounts stack, and each comes off what is left to pay, so priority order matters. On $10.00 shipping, $5.00 off and then 50% off leaves $2.50, and the reverse leaves nothing. Put the rules in one `exclusivityGroup` to allow only one.
+- `maxDiscount` is optional.
+- When shipping is already 0.00, the rule is rejected with `ZERO_DISCOUNT` and does not block another one.
 
 ### Choosing between conflicting rules
 The optional `selection` input decides which rules win when they cannot all apply. It works on both `evaluate` and `diff`, where it covers both rule sets.

@@ -95,6 +95,17 @@ export type PromoEffect =
     }
   | {
       readonly type: 'FREE_SHIPPING';
+    }
+  | {
+      /** Takes the amount off the shipping left to pay, down to zero. */
+      readonly type: 'FIXED_OFF_SHIPPING';
+      readonly amount: Money;
+    }
+  | {
+      /** Takes the percentage off the shipping left to pay. */
+      readonly type: 'PERCENT_OFF_SHIPPING';
+      readonly percent: string;
+      readonly maxDiscount?: Money;
     };
 
 export type ExclusivityGroup = string;

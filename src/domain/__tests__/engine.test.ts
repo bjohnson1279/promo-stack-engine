@@ -1410,6 +1410,111 @@ describe('customer conditions', () => {
   });
 });
 
+describe('partial shipping discounts', () => {
+  const usd = (amount: string): Money => ({ amount, currency: 'USD' });
+  const off = (amount: string): PromoRule['effect'] => ({ type: 'FIXED_OFF_SHIPPING', amount: usd(amount) });
+  const percentOff = (percent: string, maxDiscount?: string): PromoRule['effect'] => ({
+    type: 'PERCENT_OFF_SHIPPING',
+    percent,
+    ...(maxDiscount !== undefined ? { maxDiscount: usd(maxDiscount) } : {}),
+  });
+  const rule = (id: string, priority: number, effect: PromoRule['effect'], extra: Partial<PromoRule> = {}): PromoRule => ({
+    id, name: id, priority, stackable: true, effect, ...extra,
+  });
+  const run = (rules: PromoRule[], shipping = '10.00', overrides: Partial<PromoEvaluationInput> = {}) =>
+    calculate(makeBaseInput({ shippingCost: usd(shipping), rules, ...overrides }));
+
+  it.each<[string, PromoRule['effect'], string, string, string]>([
+    ['an amount', off('5.00'), '12.00', '5.00', '7.00'],
+    ['no more than the shipping cost', off('5.00'), '3.50', '3.50', '0.00'],
+    ['a percentage', percentOff('50'), '9.99', '5.00', '4.99'],
+    ['a percentage up to its cap', percentOff('50', '4.00'), '20.00', '4.00', '16.00'],
+    ['a percentage below its cap', percentOff('50', '4.00'), '6.00', '3.00', '3.00'],
+  ])('takes %s off shipping only', (_label, effect, shipping, discount, finalShipping) => {
+    const result = run([rule('SHIP', 1, effect)], shipping);
+    expect(result.appliedRuleIds).toEqual(['SHIP']);
+    expect(result.shippingDiscount.amount).toBe(discount);
+    expect(result.finalShipping.amount).toBe(finalShipping);
+    expect(result.totalItemDiscount.amount).toBe('0.00');
+    expect(result.totalDiscount.amount).toBe(discount);
+    expect(result.grandTotal.amount).toBe(new Decimal('30.00').plus(finalShipping).toFixed(2));
+    expect(result.auditTrail).toContainEqual(
+      expect.objectContaining({ stage: 'PRORATION_APPLY', action: 'APPLY', discountAmount: usd(discount) }),
+    );
+  });
+
+  it.each([
+    ['$5 off first', 1, 2, '2.50'],
+    ['50% off first', 2, 1, '0.00'],
+  ])('stacks on what is left to pay, with %s', (_label, fixedPriority, percentPriority, finalShipping) => {
+    const result = run([
+      rule('FIVE', fixedPriority, off('5.00')),
+      rule('HALF', percentPriority, percentOff('50')),
+    ]);
+    expect(result.finalShipping.amount).toBe(finalShipping);
+  });
+
+  it('lets free shipping cover the rest', () => {
+    const result = run([rule('FIVE', 1, off('5.00')), rule('FREE', 2, { type: 'FREE_SHIPPING' })]);
+    expect(result.appliedRuleIds).toEqual(['FIVE', 'FREE']);
+    expect(result.shippingDiscount.amount).toBe('10.00');
+  });
+
+  it.each<[string, PromoRule['effect'], string]>([
+    ['shipping is already free', off('5.00'), '0.00'],
+    ['the amount is zero', off('0.00'), '10.00'],
+    ['the percentage is zero', percentOff('0'), '10.00'],
+    ['the cap is zero', percentOff('50', '0.00'), '10.00'],
+  ])('is rejected and blocks nothing when %s', (_label, effect, shipping) => {
+    const result = run(
+      [rule('SHIP', 1, effect, { stackable: false }), rule('TEN', 2, { type: 'PERCENT_OFF_ORDER', percent: '10' })],
+      shipping,
+    );
+    expect(result.appliedRuleIds).toEqual(['TEN']);
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'SHIP', reason: 'ZERO_DISCOUNT' }),
+    ]);
+  });
+
+  it('applies only when the cart holds a targeted item', () => {
+    const hit = run([rule('SHIP', 1, off('5.00'), { appliesTo: { skus: ['SKU-A'] } })]);
+    expect(hit.finalShipping.amount).toBe('5.00');
+    const miss = run([rule('SHIP', 1, off('5.00'), { appliesTo: { skus: ['OTHER'] } })]);
+    expect(miss.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'SHIP', reason: 'NO_ELIGIBLE_ITEMS' }),
+    ]);
+  });
+
+  it.each<[string, PromoRule['effect']]>([
+    ['amount', { type: 'FIXED_OFF_SHIPPING', amount: { amount: '5.00', currency: 'EUR' } }],
+    ['cap', { type: 'PERCENT_OFF_SHIPPING', percent: '50', maxDiscount: { amount: '5.00', currency: 'EUR' } }],
+  ])('rejects an %s in another currency', (_label, effect) => {
+    expect(run([rule('SHIP', 1, effect)]).rejectedPromos).toEqual([
+      expect.objectContaining({
+        ruleId: 'SHIP', reason: 'CURRENCY_MISMATCH', detail: expect.stringContaining('EUR'),
+      }),
+    ]);
+  });
+
+  it.each<[string, PromoRule['effect']]>([
+    ['a negative amount', off('-5.00')],
+    ['a percentage over 100', percentOff('101')],
+    ['a negative cap', percentOff('50', '-1.00')],
+  ])('refuses %s', (_label, effect) => {
+    expect(() => run([rule('SHIP', 1, effect)])).toThrow(DomainValidationError);
+  });
+
+  it('is compared by its real saving under BEST_DEAL', () => {
+    const rules = [
+      rule('FIVE', 1, off('5.00'), { exclusivityGroup: 'G' }),
+      rule('HALF', 2, percentOff('50'), { exclusivityGroup: 'G' }),
+    ];
+    const chosen = (shipping: string) => run(rules, shipping, { selection: 'BEST_DEAL' }).appliedRuleIds;
+    expect(chosen('8.00')).toEqual(['FIVE']);
+    expect(chosen('20.00')).toEqual(['HALF']);
+  });
+});
+
 describe('best-deal selection', () => {
   const usd = (amount: string) => ({ amount, currency: 'USD' as const });
   const percentOff = (id: string, priority: number, percent: string, extra: Partial<PromoRule> = {}): PromoRule => ({
@@ -1533,6 +1638,8 @@ describe('best-deal selection', () => {
           { type: 'FIXED_OFF_ORDER', amount: usd(String(random(40))) },
           { type: 'PERCENT_OFF_SKU', targetSkus: [sku()], percent: String(random(101)) },
           { type: 'FREE_SHIPPING' },
+          { type: 'FIXED_OFF_SHIPPING', amount: usd(String(random(12))) },
+          { type: 'PERCENT_OFF_SHIPPING', percent: String(random(101)), maxDiscount: usd(String(1 + random(9))) },
           { type: 'FIXED_OFF_SKU', targetSkus: [sku()], amount: usd(String(random(20))) },
           {
             type: 'BUNDLE',

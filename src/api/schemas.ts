@@ -101,6 +101,16 @@ export const PromoEffectSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('FREE_SHIPPING'),
   }),
+  // Strict, so a misspelled maxDiscount is an error instead of an uncapped discount
+  z.strictObject({
+    type: z.literal('FIXED_OFF_SHIPPING'),
+    amount: MoneySchema,
+  }),
+  z.strictObject({
+    type: z.literal('PERCENT_OFF_SHIPPING'),
+    percent: PercentSchema,
+    maxDiscount: MoneySchema.optional(),
+  }),
 ]);
 
 // Strict, so a misspelled field is an error instead of silently changing which items match

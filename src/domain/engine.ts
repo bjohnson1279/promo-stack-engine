@@ -15,6 +15,7 @@ import {
   type PromoDiffResult,
   type PromoEvaluationInput,
   type PromoEvaluationResult,
+  type PromoEffect,
   type PromoRule,
   type PromoSelection,
   type QuantityTier,
@@ -309,6 +310,37 @@ function fixedPerUnitDiscount(
   return { total: Decimal.min(total, line.remainingSubtotal), onOfferUnitsLeft };
 }
 
+type ShippingEffect = Extract<
+  PromoEffect,
+  { type: 'FREE_SHIPPING' | 'FIXED_OFF_SHIPPING' | 'PERCENT_OFF_SHIPPING' }
+>;
+
+/** What a shipping effect takes off the shipping that is left to pay, and how the audit trail names it. */
+function shippingDiscount(
+  effect: ShippingEffect,
+  remainingShipping: Decimal,
+): { discount: Decimal; label: string } {
+  if (effect.type === 'FREE_SHIPPING') {
+    return { discount: remainingShipping, label: 'free shipping' };
+  }
+  let discount: Decimal;
+  let label: string;
+  if (effect.type === 'FIXED_OFF_SHIPPING') {
+    discount = new Decimal(effect.amount.amount);
+    label = 'fixed amount off shipping';
+  } else {
+    discount = remainingShipping.mul(effect.percent).div(HUNDRED);
+    if (effect.maxDiscount !== undefined) {
+      discount = Decimal.min(discount, effect.maxDiscount.amount);
+    }
+    label = `${effect.percent}% off shipping`;
+  }
+  return {
+    discount: Decimal.min(discount.toDecimalPlaces(2, Decimal.ROUND_HALF_UP), remainingShipping),
+    label,
+  };
+}
+
 function validateAndNormalizeInput(input: PromoEvaluationInput): {
   asOfMs: number;
   shippingCost: Decimal;
@@ -415,6 +447,7 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
 
     switch (rule.effect.type) {
       case 'PERCENT_OFF_ORDER':
+      case 'PERCENT_OFF_SHIPPING':
         parsePercentage(rule.effect.percent, `rules[${rule.id}].effect.percent`);
         if (rule.effect.maxDiscount !== undefined) {
           parseNonNegativeDecimal(
@@ -424,6 +457,7 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
         }
         break;
       case 'FIXED_OFF_ORDER':
+      case 'FIXED_OFF_SHIPPING':
         parseNonNegativeDecimal(rule.effect.amount.amount, `rules[${rule.id}].effect.amount.amount`);
         break;
       case 'PERCENT_OFF_SKU':
@@ -513,6 +547,7 @@ function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): s
   switch (rule.effect.type) {
     case 'PERCENT_OFF_ORDER':
     case 'PERCENT_OFF_SKU':
+    case 'PERCENT_OFF_SHIPPING':
       if (rule.effect.maxDiscount !== undefined && rule.effect.maxDiscount.currency !== cartCurrency) {
         return `maxDiscount currency ${rule.effect.maxDiscount.currency} does not match cart currency ${cartCurrency}`;
       }
@@ -530,6 +565,7 @@ function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): s
         ? `bundle price currency ${rule.effect.price.currency} does not match cart currency ${cartCurrency}`
         : null;
     case 'FIXED_OFF_ORDER':
+    case 'FIXED_OFF_SHIPPING':
       if (rule.effect.amount.currency !== cartCurrency) {
         return `effect amount currency ${rule.effect.amount.currency} does not match cart currency ${cartCurrency}`;
       }
@@ -1128,22 +1164,28 @@ function applyRules(
         discountAmount: toMoney(appliedTotal, currency),
         skuAllocations: allocationRecord,
       });
-    } else if (effect.type === 'FREE_SHIPPING') {
-      if (remainingShipping.lte(ZERO)) {
-        const detail = `Shipping is already 0.00 for rule "${rule.id}"`;
+    } else if (
+      effect.type === 'FREE_SHIPPING' ||
+      effect.type === 'FIXED_OFF_SHIPPING' ||
+      effect.type === 'PERCENT_OFF_SHIPPING'
+    ) {
+      const { discount, label } = shippingDiscount(effect, remainingShipping);
+      if (discount.lte(ZERO)) {
+        const detail = remainingShipping.lte(ZERO)
+          ? `Shipping is already 0.00 for rule "${rule.id}"`
+          : `Rule "${rule.id}" produced 0.00 discount`;
         rejectedPromos.push({ ruleId: rule.id, reason: 'ZERO_DISCOUNT', detail });
         auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
         continue;
       }
 
-      const discount = remainingShipping;
-      remainingShipping = ZERO;
+      remainingShipping = remainingShipping.minus(discount);
       markApplied(rule);
       auditTrail.push({
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
         action: 'APPLY',
-        detail: `Applied free shipping (${discount.toFixed(2)} ${currency})`,
+        detail: `Applied ${label} (${discount.toFixed(2)} ${currency})`,
         discountAmount: toMoney(discount, currency),
       });
     }
