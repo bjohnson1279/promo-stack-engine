@@ -1,4 +1,5 @@
-export type CurrencyCode = 'USD' | 'EUR' | 'GBP' | 'CAD' | 'AUD';
+export const CURRENCY_CODES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD'] as const;
+export type CurrencyCode = (typeof CURRENCY_CODES)[number];
 
 export interface Money {
   readonly amount: string;
@@ -296,6 +297,29 @@ export interface PromoDiffResult {
   readonly giftDeltas: readonly GiftDelta[];
   readonly legacyResult: PromoEvaluationResult;
   readonly candidateResult: PromoEvaluationResult;
+}
+
+export interface RuleCheckInput {
+  readonly rules: readonly PromoRule[];
+  /** The currency that carts in each market use. A market that is not listed is not checked. */
+  readonly marketCurrencies?: Readonly<Record<string, CurrencyCode>>;
+  /** Rules that ended before this time are not compared with others. Omitted means none has. */
+  readonly asOf?: string;
+  /** Rules that can run out, such as those with a usage limit or budget. They never make another rule unreachable. */
+  readonly limitedRuleIds?: readonly string[];
+}
+
+export type RuleFindingCode = 'INVERTED_SCHEDULE' | 'DUPLICATE_CODE' | 'SHADOWED_RULE' | 'CURRENCY_MISMATCH';
+
+/** A likely mistake in a rule set. */
+export interface RuleFinding {
+  readonly code: RuleFindingCode;
+  /** ERROR: the rule can never apply as written. WARNING: it may be intended. */
+  readonly severity: 'ERROR' | 'WARNING';
+  readonly ruleId: string;
+  /** The rules with the same code, or the one in the way. */
+  readonly relatedRuleIds: readonly string[];
+  readonly message: string;
 }
 
 export class DomainValidationError extends Error {

@@ -3,12 +3,15 @@ import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from 'fastify';
 import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import {
+  checkRules,
   createProblemDetails,
   CustomerDetailsSchema,
   diff,
   PromoEvaluationInputSchema,
   registerErrorHandlers,
   sendProblem,
+  type CurrencyCode,
+  type RuleFinding,
 } from 'promo-stack-engine';
 import { z } from 'zod';
 import { ROUTES, type Identity, type Permission } from './access.js';
@@ -37,6 +40,8 @@ export interface AppOptions {
    * default, so the service cannot start without someone deciding how callers are identified.
    */
   readonly identify: (request: FastifyRequest) => Identity | Promise<Identity>;
+  /** The currency of each market. A market that is not listed is not checked for a mismatch. */
+  readonly marketCurrencies?: Readonly<Record<string, CurrencyCode>>;
   readonly now?: () => Date;
   readonly logger?: FastifyServerOptions['logger'];
 }
@@ -175,6 +180,25 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       return { ...view, latest, published: current, left: leftOfLimits(left, current?.limits) };
     };
 
+    const findProblems = (definitions: readonly RuleDefinition[]): RuleFinding[] =>
+      checkRules({
+        rules: definitions.map(({ rule }) => rule),
+        marketCurrencies: options.marketCurrencies ?? {},
+        asOf: now().toISOString(),
+        limitedRuleIds: definitions.filter(({ limits }) => limits !== undefined).map(({ rule }) => rule.id),
+      });
+
+    /** For a rule that was just saved or published: what it would run into, or cause, among the live rules. */
+    const describeSaved = async (storeId: string, head: RuleHead) => {
+      const [view, current] = await Promise.all([describeRule(storeId, head), live.get(storeId)]);
+      const { ruleId } = head;
+      const findings = findProblems([...current.filter(({ rule }) => rule.id !== ruleId), view.latest]);
+      return {
+        ...view,
+        warnings: findings.filter((finding) => finding.ruleId === ruleId || finding.relatedRuleIds.includes(ruleId)),
+      };
+    };
+
     const v1 = scope.withTypeProvider<ZodTypeProvider>();
 
     v1.get('/v1/rules', async (request) => {
@@ -185,7 +209,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     v1.post('/v1/rules', { schema: { body: DefinitionSchema } }, async (request, reply) => {
       const { caller } = request;
       const head = await rules.create(caller, request.body);
-      return reply.code(201).send(await describeRule(caller.storeId, head));
+      return reply.code(201).send(await describeSaved(caller.storeId, head));
     });
 
     v1.get('/v1/rules/:ruleId', { schema: { params: RuleParams } }, async (request) => {
@@ -202,7 +226,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         if (definition.rule.id !== request.params.ruleId) {
           throw new ServiceError('INVALID_RULE', 'A rule cannot change its id. Create a new rule instead');
         }
-        return describeRule(caller.storeId, await rules.saveDraft(caller, definition, revision));
+        return describeSaved(caller.storeId, await rules.saveDraft(caller, definition, revision));
       },
     );
 
@@ -213,7 +237,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         const { caller } = request;
         const head = await rules.publish(caller, request.params.ruleId, request.body.revision);
         request.log.info({ ...caller, ruleId: head.ruleId, version: head.publishedVersion }, 'Rule published');
-        return describeRule(caller.storeId, head);
+        return describeSaved(caller.storeId, head);
       },
     );
 
@@ -243,6 +267,10 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         ]);
       },
     );
+
+    v1.get('/v1/rule-findings', async (request) => ({
+      findings: findProblems(await live.get(request.caller.storeId)),
+    }));
 
     v1.post('/v1/quotes', { schema: { body: QuoteSchema } }, async (request) => {
       const { checkoutId, ...cart } = request.body;

@@ -36,6 +36,11 @@ function compareAscii(a: string, b: string): number {
   return 0;
 }
 
+/** The order in which rules apply. */
+export function comparePriority(a: PromoRule, b: PromoRule): number {
+  return a.priority - b.priority || compareAscii(a.id, b.id);
+}
+
 function toMoney(value: Decimal, currency: CurrencyCode): Money {
   const quantized = value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
   const normalized = quantized.isZero() ? ZERO : quantized;
@@ -66,7 +71,7 @@ function parsePercentage(raw: string, fieldName: string): Decimal {
   return value;
 }
 
-function parseIsoTimestamp(raw: string, fieldName: string): number {
+export function parseIsoTimestamp(raw: string, fieldName: string): number {
   const ms = Date.parse(raw);
   if (Number.isNaN(ms)) {
     throw new DomainValidationError(`Invalid ISO-8601 timestamp for ${fieldName}: "${raw}"`);
@@ -74,7 +79,7 @@ function parseIsoTimestamp(raw: string, fieldName: string): number {
   return ms;
 }
 
-function normalizeCode(code: string): string {
+export function normalizeCode(code: string): string {
   return code.trim().toUpperCase();
 }
 
@@ -344,82 +349,11 @@ function shippingDiscount(
   };
 }
 
-function validateAndNormalizeInput(input: PromoEvaluationInput): {
-  asOfMs: number;
-  shippingCost: Decimal;
-  normalizedItems: CartItem[];
-  workingLines: WorkingLineItem[];
-  canonicalRules: PromoRule[];
-} {
-  if (!input.market.trim()) {
-    throw new DomainValidationError('market must be a non-empty string');
-  }
-
-  const asOfMs = parseIsoTimestamp(input.asOf, 'asOf');
-
-  if (input.shippingCost.currency !== input.currency) {
-    throw new DomainValidationError(
-      `shippingCost currency (${input.shippingCost.currency}) must match cart currency (${input.currency})`,
-    );
-  }
-  const shippingCost = parseNonNegativeDecimal(input.shippingCost.amount, 'shippingCost.amount');
-
-  // Sort items by SKU ascending for strict input-order invariance
-  const sortedRawItems = [...input.items].sort((a, b) => compareAscii(a.sku, b.sku));
-  const seenSkus = new Set<string>();
-  const normalizedItems: CartItem[] = [];
-  const workingLines: WorkingLineItem[] = [];
-
-  for (const item of sortedRawItems) {
-    if (!item.sku.trim()) {
-      throw new DomainValidationError('Cart item sku must be non-empty');
-    }
-    if (seenSkus.has(item.sku)) {
-      throw new DomainValidationError(`Duplicate SKU in cart: "${item.sku}"`);
-    }
-    seenSkus.add(item.sku);
-
-    if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
-      throw new DomainValidationError(`Cart item "${item.sku}" quantity must be a positive integer`);
-    }
-    if (item.unitPrice.currency !== input.currency) {
-      throw new DomainValidationError(
-        `Cart item "${item.sku}" currency (${item.unitPrice.currency}) must match cart currency (${input.currency})`,
-      );
-    }
-
-    const unitPrice = parseNonNegativeDecimal(item.unitPrice.amount, `items[${item.sku}].unitPrice.amount`);
-    const originalSubtotal = unitPrice
-      .mul(item.quantity)
-      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-    const normalizedItem: CartItem = {
-      sku: item.sku,
-      quantity: item.quantity,
-      unitPrice: toMoney(unitPrice, input.currency),
-      ...(item.category !== undefined ? { category: item.category } : {}),
-      ...(item.tags !== undefined ? { tags: [...item.tags].sort(compareAscii) } : {}),
-    };
-    normalizedItems.push(normalizedItem);
-
-    workingLines.push({
-      sku: item.sku,
-      ...(item.category !== undefined ? { category: item.category } : {}),
-      ...(item.tags !== undefined ? { tags: item.tags } : {}),
-      quantity: item.quantity,
-      originalSubtotal,
-      remainingSubtotal: originalSubtotal,
-      totalDiscount: ZERO,
-      offerUnitsLeft: item.quantity,
-      offerUnitsLeftValue: unitPrice.mul(item.quantity),
-      freeUnits: 0,
-      appliedRuleIds: [],
-    });
-  }
-
-  // Normalize rule ordering by ID for canonical hashing and check duplicate rule IDs
+/** Checks every rule on its own, and returns them in order of ID. */
+export function normalizeRules(rules: readonly PromoRule[]): PromoRule[] {
+  // Ordered by ID for canonical hashing
   const seenRuleIds = new Set<string>();
-  const canonicalRules = [...input.rules].sort((a, b) => compareAscii(a.id, b.id));
+  const canonicalRules = [...rules].sort((a, b) => compareAscii(a.id, b.id));
   for (const rule of canonicalRules) {
     if (!rule.id.trim()) {
       throw new DomainValidationError('Promo rule id must be non-empty');
@@ -545,6 +479,84 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
     }
   }
 
+  return canonicalRules;
+}
+
+function validateAndNormalizeInput(input: PromoEvaluationInput): {
+  asOfMs: number;
+  shippingCost: Decimal;
+  normalizedItems: CartItem[];
+  workingLines: WorkingLineItem[];
+  canonicalRules: PromoRule[];
+} {
+  if (!input.market.trim()) {
+    throw new DomainValidationError('market must be a non-empty string');
+  }
+
+  const asOfMs = parseIsoTimestamp(input.asOf, 'asOf');
+
+  if (input.shippingCost.currency !== input.currency) {
+    throw new DomainValidationError(
+      `shippingCost currency (${input.shippingCost.currency}) must match cart currency (${input.currency})`,
+    );
+  }
+  const shippingCost = parseNonNegativeDecimal(input.shippingCost.amount, 'shippingCost.amount');
+
+  // Sort items by SKU ascending for strict input-order invariance
+  const sortedRawItems = [...input.items].sort((a, b) => compareAscii(a.sku, b.sku));
+  const seenSkus = new Set<string>();
+  const normalizedItems: CartItem[] = [];
+  const workingLines: WorkingLineItem[] = [];
+
+  for (const item of sortedRawItems) {
+    if (!item.sku.trim()) {
+      throw new DomainValidationError('Cart item sku must be non-empty');
+    }
+    if (seenSkus.has(item.sku)) {
+      throw new DomainValidationError(`Duplicate SKU in cart: "${item.sku}"`);
+    }
+    seenSkus.add(item.sku);
+
+    if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+      throw new DomainValidationError(`Cart item "${item.sku}" quantity must be a positive integer`);
+    }
+    if (item.unitPrice.currency !== input.currency) {
+      throw new DomainValidationError(
+        `Cart item "${item.sku}" currency (${item.unitPrice.currency}) must match cart currency (${input.currency})`,
+      );
+    }
+
+    const unitPrice = parseNonNegativeDecimal(item.unitPrice.amount, `items[${item.sku}].unitPrice.amount`);
+    const originalSubtotal = unitPrice
+      .mul(item.quantity)
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+    const normalizedItem: CartItem = {
+      sku: item.sku,
+      quantity: item.quantity,
+      unitPrice: toMoney(unitPrice, input.currency),
+      ...(item.category !== undefined ? { category: item.category } : {}),
+      ...(item.tags !== undefined ? { tags: [...item.tags].sort(compareAscii) } : {}),
+    };
+    normalizedItems.push(normalizedItem);
+
+    workingLines.push({
+      sku: item.sku,
+      ...(item.category !== undefined ? { category: item.category } : {}),
+      ...(item.tags !== undefined ? { tags: item.tags } : {}),
+      quantity: item.quantity,
+      originalSubtotal,
+      remainingSubtotal: originalSubtotal,
+      totalDiscount: ZERO,
+      offerUnitsLeft: item.quantity,
+      offerUnitsLeftValue: unitPrice.mul(item.quantity),
+      freeUnits: 0,
+      appliedRuleIds: [],
+    });
+  }
+
+  const canonicalRules = normalizeRules(input.rules);
+
   return {
     asOfMs,
     shippingCost,
@@ -554,7 +566,7 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
   };
 }
 
-function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): string | null {
+export function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): string | null {
   if (rule.minSubtotal !== undefined && rule.minSubtotal.currency !== cartCurrency) {
     return `minSubtotal currency ${rule.minSubtotal.currency} does not match cart currency ${cartCurrency}`;
   }
@@ -1510,12 +1522,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
   // -------------------------------------------------------------------------
   // Stage 2: PRIORITY_SORT (priority ascending, tie-break by id ascending)
   // -------------------------------------------------------------------------
-  const sortedEligible = [...eligibleAfterFilter].sort((a, b) => {
-    if (a.priority !== b.priority) {
-      return a.priority - b.priority;
-    }
-    return compareAscii(a.id, b.id);
-  });
+  const sortedEligible = [...eligibleAfterFilter].sort(comparePriority);
 
   auditTrail.push({
     stage: 'PRIORITY_SORT',

@@ -45,6 +45,8 @@ npx cdk deploy -c stage=dev -c alarmEmail=<address>
 
 Pass `alarmEmail` on every deploy, because leaving it out removes the subscription. `-c store=<id>` sets the store, which is `main` by default. Do not change it later, since every key in the tables starts with it.
 
+To check rules against the currency of their markets, pass `-c marketCurrencies='{"US":"USD","DE":"EUR"}'`, also on every deploy.
+
 After deploying, add people in the Cognito console and put each in one group. The checkout backend gets a token from `TokenUrl` with its client ID and secret. It should reuse that token for its full hour, because Cognito charges for each one.
 
 ## Not built yet

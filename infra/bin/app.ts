@@ -1,4 +1,5 @@
 import { App } from 'aws-cdk-lib';
+import { parseMarketCurrencies } from '../../service/src/definition.js';
 import { PromoStack, type Stage } from '../lib/promo-stack.js';
 
 const app = new App();
@@ -11,6 +12,7 @@ new PromoStack(app, `Promo-${stage}`, {
   stage: stage satisfies Stage,
   storeId: app.node.tryGetContext('store') ?? 'main',
   alarmEmail: app.node.tryGetContext('alarmEmail'),
+  marketCurrencies: parseMarketCurrencies(app.node.tryGetContext('marketCurrencies')),
   description: 'Promo rules, usage limits, and budgets',
   terminationProtection: stage === 'production',
   tags: { app: 'promo', stage },

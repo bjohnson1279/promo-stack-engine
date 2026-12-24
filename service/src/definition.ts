@@ -1,4 +1,4 @@
-import { calculate, PromoRuleSchema, type CurrencyCode, type PromoRule } from 'promo-stack-engine';
+import { checkRules, MarketCurrenciesSchema, PromoRuleSchema, type CurrencyCode, type PromoRule } from 'promo-stack-engine';
 import { z } from 'zod';
 import { ServiceError } from './errors.js';
 
@@ -30,6 +30,15 @@ export const LimitsSchema = z
 
 export type Limits = z.infer<typeof LimitsSchema>;
 export type Budget = Partial<Record<CurrencyCode, number>>;
+
+/** Reads the setting that lists the currency of each market, such as {"US":"USD"}. */
+export function parseMarketCurrencies(setting: string | undefined): Record<string, CurrencyCode> {
+  try {
+    return MarketCurrenciesSchema.parse(JSON.parse(setting || '{}'));
+  } catch (cause) {
+    throw new Error(`The market currencies must be JSON such as {"US":"USD"}, not ${setting}`, { cause });
+  }
+}
 
 /** The path of the first field that the schema dropped, or undefined when it kept them all. */
 function findDroppedField(input: unknown, kept: unknown, path: string[] = []): string[] | undefined {
@@ -84,14 +93,10 @@ export interface RuleDefinition {
  */
 export function validateDefinition({ rule, limits }: RuleDefinition): void {
   // Throws a DomainValidationError for a rule the engine refuses, such as tiers out of order
-  calculate({
-    market: 'CHECK',
-    currency: 'USD',
-    asOf: '2000-01-01T00:00:00.000Z',
-    shippingCost: { amount: '0.00', currency: 'USD' },
-    items: [],
-    rules: [rule],
-  });
+  const error = checkRules({ rules: [rule] }).find(({ severity }) => severity === 'ERROR');
+  if (error !== undefined) {
+    throw new ServiceError('INVALID_RULE', error.message);
+  }
 
   if (limits?.budget !== undefined && rule.effect.type === 'FREE_GIFT' && rule.effect.value === undefined) {
     throw new ServiceError(
