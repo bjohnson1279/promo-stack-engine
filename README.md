@@ -21,13 +21,13 @@ flowchart LR
 ### Zero-I/O Domain Boundary (`src/domain/`)
 Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No HTTP, database, filesystem (`fs`), environment reads, or wall-clock (`Date.now()`) calls exist in domain logic — evaluation time is passed explicitly via `asOf`.
 
-- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `SpendTier`, `QuantityTier`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
+- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
 - **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic ASCII SKU ascending tie-breaking.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
   3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
-  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `BOGO`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO offer, priced net of any earlier discounts.
+  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
   5. `ZERO_FLOOR_CLAMP` — Non-negative line/shipping floor enforcement and final audit summary.
 
 ### Targeting and excluding items
@@ -46,10 +46,47 @@ Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, an
 ```
 
 - Order discounts are calculated from, and spread over, the targeted items only.
-- `PERCENT_OFF_SKU` and `BOGO` still name their SKUs, and those SKUs must also be targeted. A BOGO needs both its buy and get items.
+- `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, and `BOGO` still name their SKUs, and those SKUs must also be targeted. A BOGO needs both its buy and get items, and a bundle needs every item.
 - `FREE_SHIPPING` covers all shipping when the cart holds at least one targeted item.
 - `minSubtotal` is still checked against the whole cart.
 - A rule that targets nothing in the cart is rejected with `NO_ELIGIBLE_ITEMS`. A selector with no values is a validation error.
+
+### Fixed amount off an item
+`FIXED_OFF_SKU` takes an amount off every unit of the listed SKUs, so $5.00 off three units is $15.00:
+
+```json
+{
+  "type": "FIXED_OFF_SKU",
+  "targetSkus": ["SKU-A"],
+  "amount": { "amount": "5.00", "currency": "USD" }
+}
+```
+
+- An optional `maxDiscount` caps the whole discount across all units and SKUs. Set it to the same value as `amount` for "$5 off once".
+- A unit never goes below zero, and the excess does not move to another unit or SKU. A unit that a BOGO made free earns nothing more.
+- The full amount comes off the price after any earlier discounts, so priority order matters: 10% off and then $5.00 off a $10.00 item is $4.00, and the reverse is $4.50.
+
+### Bundles
+`BUNDLE` sells a set of specific items for one price. This one sells three items together for $40.00:
+
+```json
+{
+  "type": "BUNDLE",
+  "items": [
+    { "sku": "SKU-A", "quantity": 1 },
+    { "sku": "SKU-B", "quantity": 1 },
+    { "sku": "SKU-C", "quantity": 1 }
+  ],
+  "price": { "amount": "40.00", "currency": "USD" }
+}
+```
+
+- The price applies to every complete set in the cart. Units left over keep their normal price.
+- One SKU with a quantity of 3 gives "3 for $25". Picking any three from a category is not supported.
+- The saving is spread over the bundled items by value, to the exact penny.
+- Each unit can be in only one bundle or BOGO. The rule that runs first gets the units.
+- Percentage discounts stack in either order: a $40.00 bundle with 10% off is $36.00. A bundle never raises a price.
+- A cart without a complete set is rejected with `NO_ELIGIBLE_ITEMS`.
 
 ### Tiered discounts
 A shopper gets the highest tier reached, and it covers every targeted item or unit, not just those past the threshold. List tiers in ascending order.
@@ -87,7 +124,7 @@ A shopper gets the highest tier reached, and it covers every targeted item or un
 The optional `selection` input decides which rules win when they cannot all apply. It works on both `evaluate` and `diff`, where it covers both rule sets.
 
 - `PRIORITY` (default): the first rule in priority order wins, even if a later one saves more.
-- `BEST_DEAL`: the combination with the largest total discount wins, counting items and shipping. It respects `exclusivityGroup`, `stackable: false`, and the one-BOGO-per-unit limit.
+- `BEST_DEAL`: the combination with the largest total discount wins, counting items and shipping. It respects `exclusivityGroup`, `stackable: false`, and the limit of one BOGO or bundle per unit.
 
 With `BEST_DEAL`, the chosen rules still apply in priority order, and a tie keeps the `PRIORITY` outcome. When the choice differs from priority order, the audit trail has a `SELECT` entry with both savings. Losing rules are rejected with `EXCLUSIVITY_CONFLICT` and the `conflictingRuleId` that beat them.
 

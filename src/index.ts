@@ -4,6 +4,7 @@ export {
   DomainValidationError,
   type AuditEntry,
   type AuditStage,
+  type BundleItem,
   type CartItem,
   type CurrencyCode,
   type ExclusivityGroup,

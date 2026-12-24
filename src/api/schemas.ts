@@ -31,7 +31,7 @@ const PercentSchema = z
   .string()
   .regex(NON_NEGATIVE_DECIMAL_REGEX, 'Must be a non-negative percentage string');
 
-// Tiers are strict, so a misspelled or conflicting field is an error instead of being ignored
+// Tiers and bundle items are strict, so a misspelled or conflicting field is an error instead of being ignored
 export const SpendTierSchema = z.strictObject({
   minSubtotal: MoneySchema,
   percent: PercentSchema,
@@ -41,6 +41,11 @@ export const QuantityTierSchema = z.union([
   z.strictObject({ minQuantity: z.number().int().positive(), percent: PercentSchema }),
   z.strictObject({ minQuantity: z.number().int().positive(), unitPrice: MoneySchema }),
 ]);
+
+export const BundleItemSchema = z.strictObject({
+  sku: z.string().min(1),
+  quantity: z.number().int().positive(),
+});
 
 export const PromoEffectSchema = z.discriminatedUnion('type', [
   z.object({
@@ -57,6 +62,17 @@ export const PromoEffectSchema = z.discriminatedUnion('type', [
     targetSkus: z.array(z.string().min(1)).min(1),
     percent: PercentSchema,
     maxDiscount: MoneySchema.optional(),
+  }),
+  z.object({
+    type: z.literal('FIXED_OFF_SKU'),
+    targetSkus: z.array(z.string().min(1)).min(1),
+    amount: MoneySchema,
+    maxDiscount: MoneySchema.optional(),
+  }),
+  z.object({
+    type: z.literal('BUNDLE'),
+    items: z.array(BundleItemSchema).min(1),
+    price: MoneySchema,
   }),
   z.object({
     type: z.literal('BOGO'),

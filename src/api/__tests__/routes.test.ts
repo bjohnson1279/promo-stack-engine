@@ -239,7 +239,7 @@ describe('Fastify REST API routes', () => {
     });
   });
 
-  describe('tiered discounts', () => {
+  describe('discount types', () => {
     const usd = (amount: string) => ({ amount, currency: 'USD' });
     const evaluate = (effect: object, quantity = 10) =>
       app.inject({
@@ -251,7 +251,7 @@ describe('Fastify REST API routes', () => {
           asOf: '2026-06-15T12:00:00.000Z',
           shippingCost: usd('0.00'),
           items: [{ sku: 'A', quantity, unitPrice: usd('10.00') }],
-          rules: [{ id: 'TIERS', name: 'tiers', priority: 1, stackable: true, effect }],
+          rules: [{ id: 'RULE', name: 'rule', priority: 1, stackable: true, effect }],
         },
       });
 
@@ -259,6 +259,11 @@ describe('Fastify REST API routes', () => {
       ['spend tiers', { type: 'TIERED_SPEND', tiers: [{ minSubtotal: usd('50.00'), percent: '10' }] }, '90.00'],
       ['percentage price breaks', { type: 'TIERED_QUANTITY', tiers: [{ minQuantity: 10, percent: '25' }] }, '75.00'],
       ['unit price breaks', { type: 'TIERED_QUANTITY', tiers: [{ minQuantity: 10, unitPrice: usd('8.00') }] }, '80.00'],
+      ['a fixed amount off a SKU', { type: 'FIXED_OFF_SKU', targetSkus: ['A'], amount: usd('5.00') }, '50.00'],
+      ['a capped amount off a SKU', {
+        type: 'FIXED_OFF_SKU', targetSkus: ['A'], amount: usd('5.00'), maxDiscount: usd('5.00'),
+      }, '95.00'],
+      ['a bundle price', { type: 'BUNDLE', items: [{ sku: 'A', quantity: 3 }], price: usd('25.00') }, '85.00'],
     ])('applies %s', async (_label, effect, total) => {
       const res = await evaluate(effect);
       expect(res.statusCode).toBe(200);
@@ -278,6 +283,11 @@ describe('Fastify REST API routes', () => {
       }],
       ['a misspelled tier field', {
         type: 'TIERED_SPEND', tiers: [{ minSubtotal: usd('1.00'), percent: '10', maxDiscout: usd('5.00') }],
+      }],
+      ['a fixed discount with no target SKUs', { type: 'FIXED_OFF_SKU', targetSkus: [], amount: usd('5.00') }],
+      ['a bundle with no items', { type: 'BUNDLE', items: [], price: usd('5.00') }],
+      ['a misspelled bundle item field', {
+        type: 'BUNDLE', items: [{ sku: 'A', quantity: 1, qty: 3 }], price: usd('5.00'),
       }],
     ])('returns 400 for %s', async (_label, effect) => {
       expect((await evaluate(effect)).statusCode).toBe(400);

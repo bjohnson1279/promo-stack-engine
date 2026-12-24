@@ -5,6 +5,7 @@ import { prorateLargestRemainder } from '../prorate.js';
 import {
   DomainValidationError,
   type CartItem,
+  type Money,
   type PromoEvaluationInput,
   type PromoRule,
   type QuantityTier,
@@ -955,6 +956,208 @@ describe('quantity price breaks', () => {
   });
 });
 
+describe('fixed amount off SKUs', () => {
+  const usd = (amount: string) => ({ amount, currency: 'USD' as const });
+  const units = (sku: string, quantity: number, price = '10.00'): CartItem => ({
+    sku, quantity, unitPrice: usd(price),
+  });
+  const off = (amount: string, targetSkus = ['A'], extra: { priority?: number; maxDiscount?: string } = {}): PromoRule => ({
+    id: 'OFF', name: 'Off each', priority: extra.priority ?? 5, stackable: true,
+    effect: {
+      type: 'FIXED_OFF_SKU', targetSkus, amount: usd(amount),
+      ...(extra.maxDiscount !== undefined ? { maxDiscount: usd(extra.maxDiscount) } : {}),
+    },
+  });
+  const bogo = (priority: number, buyQuantity = 1): PromoRule => ({
+    id: `BOGO-${priority}`, name: 'Buy some get 1', priority, stackable: true,
+    effect: { type: 'BOGO', buySku: 'A', buyQuantity, getSku: 'A', getQuantity: 1 },
+  });
+  const run = (items: CartItem[], rules: PromoRule[]) => calculate(makeBaseInput({ items, rules }));
+  const discounts = (items: CartItem[], rules: PromoRule[]) =>
+    run(items, rules).lineItems.map((l) => l.totalDiscount.amount);
+
+  it('takes the amount off every unit of each target SKU', () => {
+    expect(discounts([units('A', 3), units('B', 2), units('C', 1)], [off('4.00', ['A', 'B'])]))
+      .toEqual(['12.00', '8.00', '0.00']);
+  });
+
+  it('never takes more than an item costs, and does not move the excess to another item', () => {
+    expect(discounts([units('A', 2, '3.00'), units('B', 1)], [off('5.00', ['A', 'B'])])).toEqual(['6.00', '5.00']);
+  });
+
+  it('caps the whole discount at maxDiscount', () => {
+    expect(discounts([units('A', 2), units('B', 1)], [off('5.00', ['A', 'B'], { maxDiscount: '9.00' })]))
+      .toEqual(['6.00', '3.00']);
+  });
+
+  it('takes the full amount off an already discounted price', () => {
+    const coupon: PromoRule = {
+      id: 'TEN', name: '10% off', priority: 1, stackable: true, effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+    };
+    expect(run([units('A', 1)], [coupon, off('5.00')]).finalSubtotal.amount).toBe('4.00');
+  });
+
+  it.each([1, 9])('gives nothing on a unit that a BOGO makes free (BOGO priority %i)', (priority) => {
+    expect(run([units('A', 2)], [bogo(priority), off('5.00')]).finalSubtotal.amount).toBe('5.00');
+  });
+
+  it('prices the units left for a second BOGO at the reduced price', () => {
+    // 5 units: 2 paid + 1 free, then 1 paid + 1 free, all paid units at 5.00
+    expect(run([units('A', 5)], [bogo(1, 2), off('5.00'), bogo(9)]).finalSubtotal.amount).toBe('15.00');
+  });
+
+  it('honors targeting', () => {
+    expect(discounts([units('A', 1), units('B', 1)], [{ ...off('4.00', ['A', 'B']), excludes: { skus: ['A'] } }]))
+      .toEqual(['0.00', '4.00']);
+  });
+
+  it.each([
+    ['NO_ELIGIBLE_ITEMS', off('5.00', ['Z'])],
+    ['ZERO_DISCOUNT', off('0.00')],
+  ])('rejects with %s when there is nothing to give', (reason, rule) => {
+    expect(run([units('A', 1)], [rule]).rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'OFF', reason }),
+    ]);
+  });
+
+  it.each<[string, { amount: Money; maxDiscount?: Money }]>([
+    ['amount', { amount: { amount: '5.00', currency: 'EUR' } }],
+    ['maxDiscount', { amount: usd('5.00'), maxDiscount: { amount: '5.00', currency: 'EUR' } }],
+  ])('rejects the rule when %s is in another currency', (_label, fields) => {
+    const rule: PromoRule = { ...off('5.00'), effect: { type: 'FIXED_OFF_SKU', targetSkus: ['A'], ...fields } };
+    expect(run([units('A', 1)], [rule]).rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'OFF', reason: 'CURRENCY_MISMATCH' }),
+    ]);
+  });
+
+  it.each([
+    ['amount', off('-1.00')],
+    ['maxDiscount', off('1.00', ['A'], { maxDiscount: '-1.00' })],
+  ])('throws DomainValidationError for a negative %s', (_label, rule) => {
+    expect(() => run([units('A', 1)], [rule])).toThrow(DomainValidationError);
+  });
+});
+
+describe('fixed-price bundles', () => {
+  const usd = (amount: string) => ({ amount, currency: 'USD' as const });
+  const units = (sku: string, quantity: number, price: string): CartItem => ({
+    sku, quantity, unitPrice: usd(price),
+  });
+  const bundle = (
+    price: string,
+    items: { sku: string; quantity: number }[],
+    extra: Partial<PromoRule> = {},
+  ): PromoRule => ({
+    id: 'BUNDLE', name: 'Bundle', priority: 5, stackable: true, ...extra,
+    effect: { type: 'BUNDLE', items, price: usd(price) },
+  });
+  const one = (...skus: string[]) => skus.map((sku) => ({ sku, quantity: 1 }));
+  const percentOff = (priority: number): PromoRule => ({
+    id: 'TEN', name: '10% off', priority, stackable: true, effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+  });
+  const cart = [units('A', 1, '25.00'), units('B', 1, '15.00'), units('C', 1, '10.00')];
+  const run = (items: CartItem[], rules: PromoRule[], extra: Partial<PromoEvaluationInput> = {}) =>
+    calculate(makeBaseInput({ items, rules, ...extra }));
+
+  it('sells three items for one price, spreading the saving by value', () => {
+    const result = run(cart, [bundle('40.00', one('A', 'B', 'C'))]);
+    expect(result.finalSubtotal.amount).toBe('40.00');
+    expect(result.lineItems.map((l) => l.totalDiscount.amount)).toEqual(['5.00', '3.00', '2.00']);
+    expect(result.appliedRuleIds).toEqual(['BUNDLE']);
+  });
+
+  it('prices every complete set and leaves the other units at full price', () => {
+    const items = [units('A', 5, '10.00'), units('B', 2, '20.00')];
+    // Two sets of 2x A + 1x B at 30.00, plus one A at 10.00
+    expect(run(items, [bundle('30.00', [{ sku: 'A', quantity: 2 }, { sku: 'B', quantity: 1 }])]).finalSubtotal.amount)
+      .toBe('70.00');
+  });
+
+  it('works for several units of one SKU', () => {
+    expect(run([units('A', 7, '10.00')], [bundle('25.00', [{ sku: 'A', quantity: 3 }])]).finalSubtotal.amount)
+      .toBe('60.00');
+  });
+
+  it('hits the bundle price exactly when the saving does not split evenly', () => {
+    const items = [units('A', 1, '9.99'), units('B', 1, '9.99'), units('C', 1, '9.99')];
+    expect(run(items, [bundle('19.99', one('A', 'B', 'C'))]).finalSubtotal.amount).toBe('19.99');
+  });
+
+  it('gives free items for a zero price', () => {
+    expect(run(cart, [bundle('0.00', one('A', 'B'))]).finalSubtotal.amount).toBe('10.00');
+  });
+
+  it.each([
+    ['an item is missing', one('A', 'Z')],
+    ['too few units are in the cart', [{ sku: 'A', quantity: 2 }]],
+  ])('rejects with NO_ELIGIBLE_ITEMS when %s', (_label, items) => {
+    expect(run(cart, [bundle('1.00', items)]).rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'BUNDLE', reason: 'NO_ELIGIBLE_ITEMS' }),
+    ]);
+  });
+
+  it('rejects with NO_ELIGIBLE_ITEMS when a bundled item is excluded', () => {
+    const rule = bundle('40.00', one('A', 'B', 'C'), { excludes: { skus: ['B'] } });
+    expect(run(cart, [rule]).rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'BUNDLE', reason: 'NO_ELIGIBLE_ITEMS' }),
+    ]);
+  });
+
+  it.each(['50.00', '60.00'])('never raises the price (bundle at %s)', (price) => {
+    const result = run(cart, [bundle(price, one('A', 'B', 'C'))]);
+    expect(result.finalSubtotal.amount).toBe('50.00');
+    expect(result.rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'BUNDLE', reason: 'ZERO_DISCOUNT' }),
+    ]);
+  });
+
+  it.each([1, 9])('stacks to the same total whether a coupon runs before or after it (priority %i)', (priority) => {
+    expect(run(cart, [percentOff(priority), bundle('40.00', one('A', 'B', 'C'))]).finalSubtotal.amount).toBe('36.00');
+  });
+
+  it.each([1, 9])('never puts a unit in both a bundle and a BOGO (BOGO priority %i)', (priority) => {
+    const bogo: PromoRule = {
+      id: 'BOGO', name: 'Buy A get B', priority, stackable: true,
+      effect: { type: 'BOGO', buySku: 'A', buyQuantity: 1, getSku: 'B', getQuantity: 1 },
+    };
+    const result = run(cart, [bogo, bundle('40.00', one('A', 'B', 'C'))]);
+    expect(result.appliedRuleIds).toEqual([priority === 1 ? 'BOGO' : 'BUNDLE']);
+  });
+
+  it('leaves unused units for a second bundle', () => {
+    const items = [units('A', 3, '10.00'), units('B', 1, '10.00')];
+    const pair = bundle('15.00', one('A', 'B'), { id: 'PAIR', priority: 1 });
+    expect(run(items, [pair, bundle('12.00', [{ sku: 'A', quantity: 2 }])]).finalSubtotal.amount).toBe('27.00');
+  });
+
+  it('gives shared units to the bundle that saves more under BEST_DEAL', () => {
+    const small = bundle('38.00', one('A', 'B'), { id: 'SMALL', priority: 1 });
+    const large = bundle('40.00', one('A', 'B', 'C'), { id: 'LARGE' });
+    expect(run(cart, [small, large]).appliedRuleIds).toEqual(['SMALL']);
+    expect(run(cart, [small, large], { selection: 'BEST_DEAL' }).appliedRuleIds).toEqual(['LARGE']);
+  });
+
+  it('rejects the rule when the price is in another currency', () => {
+    const rule: PromoRule = {
+      ...bundle('1.00', one('A')),
+      effect: { type: 'BUNDLE', items: one('A'), price: { amount: '1.00', currency: 'EUR' } },
+    };
+    expect(run(cart, [rule]).rejectedPromos).toEqual([
+      expect.objectContaining({ ruleId: 'BUNDLE', reason: 'CURRENCY_MISMATCH' }),
+    ]);
+  });
+
+  it.each([
+    ['no items', bundle('1.00', [])],
+    ['a repeated SKU', bundle('1.00', one('A', 'A'))],
+    ['a zero quantity', bundle('1.00', [{ sku: 'A', quantity: 0 }])],
+    ['a fractional quantity', bundle('1.00', [{ sku: 'A', quantity: 1.5 }])],
+    ['a negative price', bundle('-1.00', one('A'))],
+  ])('throws DomainValidationError for %s', (_label, rule) => {
+    expect(() => run(cart, [rule])).toThrow(DomainValidationError);
+  });
+});
+
 describe('best-deal selection', () => {
   const usd = (amount: string) => ({ amount, currency: 'USD' as const });
   const percentOff = (id: string, priority: number, percent: string, extra: Partial<PromoRule> = {}): PromoRule => ({
@@ -1078,6 +1281,12 @@ describe('best-deal selection', () => {
           { type: 'FIXED_OFF_ORDER', amount: usd(String(random(40))) },
           { type: 'PERCENT_OFF_SKU', targetSkus: [sku()], percent: String(random(101)) },
           { type: 'FREE_SHIPPING' },
+          { type: 'FIXED_OFF_SKU', targetSkus: [sku()], amount: usd(String(random(20))) },
+          {
+            type: 'BUNDLE',
+            items: [{ sku: 'S0', quantity: 1 + random(2) }, { sku: `S${1 + random(2)}`, quantity: 1 }],
+            price: usd(String(random(60))),
+          },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1 + random(2), getSku: sku(), getQuantity: 1 },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1, getSku: sku(), getQuantity: 1, discountPercent: '50' },
           {

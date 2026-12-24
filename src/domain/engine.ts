@@ -131,10 +131,12 @@ interface WorkingLineItem {
   readonly originalSubtotal: Decimal;
   remainingSubtotal: Decimal;
   totalDiscount: Decimal;
-  /** Units not yet used by a BOGO rule, as either a buy or a get unit. */
-  bogoUnitsLeft: number;
+  /** Units not yet used by a BOGO or bundle rule. */
+  offerUnitsLeft: number;
   /** Current value of those units, net of the other discounts applied so far. */
-  bogoUnitsLeftValue: Decimal;
+  offerUnitsLeftValue: Decimal;
+  /** Units that a BOGO or bundle rule made free. */
+  freeUnits: number;
   readonly appliedRuleIds: string[];
 }
 
@@ -209,10 +211,28 @@ function quantityTierDiscount(line: WorkingLineItem, tier: QuantityTier): Decima
   );
 }
 
-function consumeBogoUnits(line: WorkingLineItem, units: number): void {
-  const unitsLeft = line.bogoUnitsLeft - units;
-  line.bogoUnitsLeftValue = line.bogoUnitsLeftValue.mul(unitsLeft).div(line.bogoUnitsLeft);
-  line.bogoUnitsLeft = unitsLeft;
+function consumeOfferUnits(line: WorkingLineItem, units: number): void {
+  const unitsLeft = line.offerUnitsLeft - units;
+  line.offerUnitsLeftValue = line.offerUnitsLeftValue.mul(unitsLeft).div(line.offerUnitsLeft);
+  line.offerUnitsLeft = unitsLeft;
+}
+
+/**
+ * What `amount` off each unit is worth on a line. No unit goes below zero, so units
+ * that are already free earn nothing. Units already used by an offer are kept apart
+ * from the rest, because the two can have different prices by now.
+ */
+function fixedPerUnitDiscount(
+  line: WorkingLineItem,
+  amount: Decimal,
+): { total: Decimal; onOfferUnitsLeft: Decimal } {
+  const onOfferUnitsLeft = Decimal.min(amount.mul(line.offerUnitsLeft), line.offerUnitsLeftValue);
+  const usedPaidUnits = line.quantity - line.offerUnitsLeft - line.freeUnits;
+  const usedValue = Decimal.max(ZERO, line.remainingSubtotal.minus(line.offerUnitsLeftValue));
+  const total = onOfferUnitsLeft
+    .plus(Decimal.min(amount.mul(usedPaidUnits), usedValue))
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  return { total: Decimal.min(total, line.remainingSubtotal), onOfferUnitsLeft };
 }
 
 function validateAndNormalizeInput(input: PromoEvaluationInput): {
@@ -281,8 +301,9 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
       originalSubtotal,
       remainingSubtotal: originalSubtotal,
       totalDiscount: ZERO,
-      bogoUnitsLeft: item.quantity,
-      bogoUnitsLeftValue: unitPrice.mul(item.quantity),
+      offerUnitsLeft: item.quantity,
+      offerUnitsLeftValue: unitPrice.mul(item.quantity),
+      freeUnits: 0,
       appliedRuleIds: [],
     });
   }
@@ -337,6 +358,29 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
           );
         }
         break;
+      case 'FIXED_OFF_SKU':
+        parseNonNegativeDecimal(rule.effect.amount.amount, `rules[${rule.id}].effect.amount.amount`);
+        if (rule.effect.maxDiscount !== undefined) {
+          parseNonNegativeDecimal(
+            rule.effect.maxDiscount.amount,
+            `rules[${rule.id}].effect.maxDiscount.amount`,
+          );
+        }
+        break;
+      case 'BUNDLE': {
+        const field = `rules[${rule.id}].effect.items`;
+        if (rule.effect.items.length === 0) {
+          throw new DomainValidationError(`${field} must list at least one item`);
+        }
+        if (new Set(rule.effect.items.map(({ sku }) => sku)).size < rule.effect.items.length) {
+          throw new DomainValidationError(`${field} must list each SKU only once`);
+        }
+        if (rule.effect.items.some(({ quantity }) => !Number.isInteger(quantity) || quantity <= 0)) {
+          throw new DomainValidationError(`${field} quantities must be positive integers`);
+        }
+        parseNonNegativeDecimal(rule.effect.price.amount, `rules[${rule.id}].effect.price.amount`);
+        break;
+      }
       case 'BOGO':
         if (!Number.isInteger(rule.effect.buyQuantity) || rule.effect.buyQuantity <= 0) {
           throw new DomainValidationError(`rules[${rule.id}].effect.buyQuantity must be a positive integer`);
@@ -388,6 +432,18 @@ function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyCode): s
         return `maxDiscount currency ${rule.effect.maxDiscount.currency} does not match cart currency ${cartCurrency}`;
       }
       return null;
+    case 'FIXED_OFF_SKU': {
+      const mismatch = [rule.effect.amount, rule.effect.maxDiscount].find(
+        (money) => money !== undefined && money.currency !== cartCurrency,
+      );
+      return mismatch !== undefined
+        ? `effect currency ${mismatch.currency} does not match cart currency ${cartCurrency}`
+        : null;
+    }
+    case 'BUNDLE':
+      return rule.effect.price.currency !== cartCurrency
+        ? `bundle price currency ${rule.effect.price.currency} does not match cart currency ${cartCurrency}`
+        : null;
     case 'FIXED_OFF_ORDER':
       if (rule.effect.amount.currency !== cartCurrency) {
         return `effect amount currency ${rule.effect.amount.currency} does not match cart currency ${cartCurrency}`;
@@ -459,9 +515,10 @@ function applyRules(
       }
       const clampedAlloc = Decimal.min(rawAlloc, line.remainingSubtotal);
       if (clampedAlloc.gt(ZERO)) {
-        if (rule.effect.type !== 'BOGO') {
-          // A line discount lowers every unit's value by the same proportion
-          line.bogoUnitsLeftValue = line.bogoUnitsLeftValue
+        if (!['BOGO', 'BUNDLE', 'FIXED_OFF_SKU'].includes(rule.effect.type)) {
+          // Those three update the unit values themselves. Any other discount lowers every
+          // unit's value by the same proportion
+          line.offerUnitsLeftValue = line.offerUnitsLeftValue
             .mul(line.remainingSubtotal.minus(clampedAlloc))
             .div(line.remainingSubtotal);
         }
@@ -720,6 +777,111 @@ function applyRules(
         discountAmount: toMoney(appliedTotal, currency),
         skuAllocations: allocationRecord,
       });
+    } else if (effect.type === 'FIXED_OFF_SKU') {
+      const discounted = scopedLines
+        .filter((line) => effect.targetSkus.includes(line.sku) && line.remainingSubtotal.gt(ZERO))
+        .map((line) => ({ line, ...fixedPerUnitDiscount(line, new Decimal(effect.amount.amount)) }));
+      if (discounted.length === 0) {
+        const detail = `No eligible target SKUs remaining for rule "${rule.id}"`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const uncapped = discounted.reduce((sum, { total }) => sum.plus(total), ZERO);
+      const cap = new Decimal(effect.maxDiscount?.amount ?? uncapped).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const boundedDiscount = Decimal.min(uncapped, cap);
+
+      if (boundedDiscount.lte(ZERO)) {
+        const detail = `Rule "${rule.id}" produced 0.00 discount`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'ZERO_DISCOUNT', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const allocations = prorateLargestRemainder(
+        boundedDiscount,
+        discounted.map(({ line, total }) => ({ sku: line.sku, weight: total })),
+      );
+      for (const { line, onOfferUnitsLeft } of discounted) {
+        line.offerUnitsLeftValue = line.offerUnitsLeftValue.minus(
+          onOfferUnitsLeft.mul(boundedDiscount).div(uncapped),
+        );
+      }
+      const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
+
+      markApplied(rule);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Applied ${toMoney(new Decimal(effect.amount.amount), currency).amount} ${currency} off each unit of targeted SKUs (${appliedTotal.toFixed(2)} ${currency})`,
+        discountAmount: toMoney(appliedTotal, currency),
+        skuAllocations: allocationRecord,
+      });
+    } else if (effect.type === 'BUNDLE') {
+      const parts = effect.items.flatMap(({ sku, quantity }) => {
+        const line = scopedLines.find((candidate) => candidate.sku === sku);
+        return line !== undefined ? [{ line, quantity }] : [];
+      });
+      const bundleCount =
+        parts.length === effect.items.length
+          ? Math.min(...parts.map(({ line, quantity }) => Math.floor(line.offerUnitsLeft / quantity)))
+          : 0;
+      if (bundleCount === 0) {
+        const detail = `The targeted items hold no complete bundle for rule "${rule.id}" among units not already used in another offer`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const bundled = parts.map(({ line, quantity }) => {
+        const units = quantity * bundleCount;
+        return {
+          line,
+          units,
+          listValue: line.originalSubtotal.mul(units).div(line.quantity),
+          currentValue: line.offerUnitsLeftValue.mul(units).div(line.offerUnitsLeft),
+        };
+      });
+      const listValue = bundled.reduce((sum, part) => sum.plus(part.listValue), ZERO);
+      const currentValue = bundled.reduce((sum, part) => sum.plus(part.currentValue), ZERO);
+      const bundlePrice = new Decimal(effect.price.amount);
+      const saving = listValue.minus(bundlePrice.mul(bundleCount));
+      // Lowers what is left in the ratio of bundle price to list price, so a percentage
+      // off is worth the same whether it runs before or after this rule
+      const discount = saving.gt(ZERO)
+        ? currentValue.mul(saving).div(listValue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        : ZERO;
+
+      if (discount.lte(ZERO)) {
+        const detail = `Rule "${rule.id}" produced 0.00 discount`;
+        rejectedPromos.push({ ruleId: rule.id, reason: 'ZERO_DISCOUNT', detail });
+        auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
+        continue;
+      }
+
+      const allocations = prorateLargestRemainder(
+        discount,
+        bundled.map(({ line, currentValue: weight }) => ({ sku: line.sku, weight })),
+      );
+      for (const { line, units } of bundled) {
+        consumeOfferUnits(line, units);
+        if (bundlePrice.isZero()) {
+          line.freeUnits += units;
+        }
+      }
+      const { appliedTotal, allocationRecord } = applySkuAllocations(rule, allocations);
+
+      markApplied(rule);
+      auditTrail.push({
+        stage: 'PRORATION_APPLY',
+        ruleId: rule.id,
+        action: 'APPLY',
+        detail: `Applied bundle price (${bundleCount}x at ${bundlePrice.toFixed(2)} ${currency})`,
+        discountAmount: toMoney(appliedTotal, currency),
+        skuAllocations: allocationRecord,
+      });
     } else if (effect.type === 'BOGO') {
       const buyLine = scopedLines.find((line) => line.sku === effect.buySku);
       const getLine = scopedLines.find((line) => line.sku === effect.getSku);
@@ -730,28 +892,28 @@ function applyRules(
         continue;
       }
 
-      // Each unit can take part in only one BOGO offer, as a buy or a get unit
+      // Each unit can take part in only one offer: a bundle, or a BOGO as a buy or a get unit
       let eligibleGetUnits = 0;
       if (effect.buySku === effect.getSku) {
         const bundleSize = effect.buyQuantity + effect.getQuantity;
-        eligibleGetUnits = Math.floor(buyLine.bogoUnitsLeft / bundleSize) * effect.getQuantity;
+        eligibleGetUnits = Math.floor(buyLine.offerUnitsLeft / bundleSize) * effect.getQuantity;
       } else {
-        const bundles = Math.floor(buyLine.bogoUnitsLeft / effect.buyQuantity);
-        eligibleGetUnits = Math.min(getLine.bogoUnitsLeft, bundles * effect.getQuantity);
+        const bundles = Math.floor(buyLine.offerUnitsLeft / effect.buyQuantity);
+        eligibleGetUnits = Math.min(getLine.offerUnitsLeft, bundles * effect.getQuantity);
       }
 
       if (eligibleGetUnits <= 0) {
-        const detail = `BOGO rule "${rule.id}" quantity threshold not met by units not already used in another BOGO`;
+        const detail = `BOGO rule "${rule.id}" quantity threshold not met by units not already used in another offer`;
         rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
         auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
         continue;
       }
 
       const discountPercent = new Decimal(effect.discountPercent ?? '100');
-      const rawDiscount = getLine.bogoUnitsLeftValue
+      const rawDiscount = getLine.offerUnitsLeftValue
         .mul(eligibleGetUnits)
         .mul(discountPercent)
-        .div(HUNDRED.mul(getLine.bogoUnitsLeft))
+        .div(HUNDRED.mul(getLine.offerUnitsLeft))
         .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
       const boundedDiscount = Decimal.min(rawDiscount, getLine.remainingSubtotal);
 
@@ -762,8 +924,11 @@ function applyRules(
         continue;
       }
 
-      consumeBogoUnits(getLine, eligibleGetUnits);
-      consumeBogoUnits(
+      consumeOfferUnits(getLine, eligibleGetUnits);
+      if (discountPercent.eq(HUNDRED)) {
+        getLine.freeUnits += eligibleGetUnits;
+      }
+      consumeOfferUnits(
         buyLine,
         Math.ceil(eligibleGetUnits / effect.getQuantity) * effect.buyQuantity,
       );
@@ -845,12 +1010,21 @@ function applyRules(
   return { workingLines, appliedRuleIds, remainingShipping, rejectedPromos, auditTrail };
 }
 
-function sharesBogoSku(a: PromoRule, b: PromoRule): boolean {
-  if (a.effect.type !== 'BOGO' || b.effect.type !== 'BOGO') {
-    return false;
+/** The SKUs whose units a rule uses up, so that no other offer can use them. */
+function offerSkus({ effect }: PromoRule): string[] {
+  switch (effect.type) {
+    case 'BOGO':
+      return [effect.buySku, effect.getSku];
+    case 'BUNDLE':
+      return effect.items.map(({ sku }) => sku);
+    default:
+      return [];
   }
-  const skus = [b.effect.buySku, b.effect.getSku];
-  return skus.includes(a.effect.buySku) || skus.includes(a.effect.getSku);
+}
+
+function sharesOfferSku(a: PromoRule, b: PromoRule): boolean {
+  const skus = offerSkus(b);
+  return offerSkus(a).some((sku) => skus.includes(sku));
 }
 
 function sharesGroup(a: PromoRule, b: PromoRule): boolean {
@@ -859,7 +1033,7 @@ function sharesGroup(a: PromoRule, b: PromoRule): boolean {
 
 /** Whether applying one rule can stop the other from applying in full. */
 function competes(a: PromoRule, b: PromoRule): boolean {
-  return !a.stackable || !b.stackable || sharesGroup(a, b) || sharesBogoSku(a, b);
+  return !a.stackable || !b.stackable || sharesGroup(a, b) || sharesOfferSku(a, b);
 }
 
 /**
@@ -894,7 +1068,7 @@ function findBestDeal(
   }
 
   // Each slot contributes at most one rule to a combination. Skipping a slot can only
-  // help when it frees units for another BOGO, so only those slots offer null.
+  // help when it frees units for another BOGO or bundle, so only those slots offer null.
   const stackable = useful.filter((rule) => rule.stackable);
   const slots: (PromoRule | null)[][] = [];
   const seenGroups = new Set<string>();
@@ -908,7 +1082,7 @@ function findBestDeal(
     }
     const members = group === undefined ? [rule] : stackable.filter((other) => sharesGroup(rule, other));
     const sharesUnits = members.some((member) =>
-      stackable.some((other) => !members.includes(other) && sharesBogoSku(member, other)),
+      stackable.some((other) => !members.includes(other) && sharesOfferSku(member, other)),
     );
     slots.push(sharesUnits ? [...members, null] : members);
   }
