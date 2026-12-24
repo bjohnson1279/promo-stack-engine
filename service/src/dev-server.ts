@@ -3,7 +3,7 @@
  * as one fixed user, so it listens on 127.0.0.1 only and refuses a real AWS endpoint.
  */
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { buildApp } from './app.js';
+import { buildApp, buildServices } from './app.js';
 import { createLocalTables } from './tables.js';
 
 const endpoint = process.env['DYNAMODB_ENDPOINT'] ?? 'http://127.0.0.1:8000';
@@ -25,4 +25,16 @@ const app = await buildApp({
   identify: () => ({ storeId: 'dev', actor: 'local-developer' }),
   logger: true,
 });
+
+const { checkouts } = buildServices({ client, tables });
+setInterval(() => {
+  checkouts.expireHolds().then(
+    ({ expired, skipped, failures }) => {
+      app.log.info({ expired, skipped, failed: failures.length }, 'Expired holds');
+      failures.forEach(({ error, ...hold }) => app.log.error({ err: error, ...hold }, 'Could not expire a hold'));
+    },
+    (error: unknown) => app.log.error({ err: error }, 'Could not expire holds'),
+  );
+}, 60_000).unref();
+
 await app.listen({ host: '127.0.0.1', port: Number(process.env['PORT'] ?? 3001) });

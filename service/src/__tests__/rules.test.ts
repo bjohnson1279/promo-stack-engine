@@ -199,6 +199,20 @@ describe('counters', () => {
     expect(await left()).toEqual({ budgetLeft: {} });
   });
 
+  it('goes on from the old count when a dropped limit returns', async () => {
+    await h.live(percentOff('TEN', '10'), { totalUses: 100, budget: { USD: 5000 } });
+    await h.take('TEN', { uses: 30, cents: 3000 });
+    await relimit();
+    await relimit({ totalUses: 110, budget: { USD: 5000 } });
+    expect(await left()).toEqual({ usesLeft: 80, budgetLeft: { USD: 2000 } });
+  });
+
+  it('keeps its bookkeeping out of the API', async () => {
+    await h.live(percentOff('TEN', '10'), { totalUses: 100 });
+    expect((await h.get('rules/TEN')).body).not.toHaveProperty('counted');
+    expect((await h.get('rules')).body.rules[0]).not.toHaveProperty('counted');
+  });
+
   it('does not refill when a paused rule goes live again', async () => {
     await h.live(percentOff('TEN', '10'), { totalUses: 100 });
     await h.take('TEN', { uses: 40 });

@@ -10,7 +10,7 @@ import type { RuleDefinition } from './definition.js';
 import { validateDefinition } from './definition.js';
 import { ServiceError } from './errors.js';
 import { keys, type TableNames } from './tables.js';
-import { limitChange } from './usage-store.js';
+import { limitChange, type CountedLimits } from './usage-store.js';
 
 /** Who is asking, and for which store. It comes from the caller's credentials, never from the request. */
 export interface Caller {
@@ -29,6 +29,8 @@ export interface RuleHead {
   readonly latestVersion: number;
   /** The version last put live. It stays set while the rule is paused. */
   readonly publishedVersion?: number;
+  /** What the counters were last set up for. Not part of the API. */
+  readonly counted?: CountedLimits;
   readonly updatedAt: string;
   readonly updatedBy: string;
 }
@@ -156,22 +158,20 @@ export class RuleStore {
     if (head.status === 'LIVE' && head.publishedVersion === head.latestVersion) {
       throw new ServiceError('NOTHING_TO_PUBLISH', `The latest version of rule "${ruleId}" is already live`);
     }
-    const [latest, published] = await Promise.all([
-      this.getVersion(storeId, ruleId, head.latestVersion),
-      head.publishedVersion !== undefined ? this.getVersion(storeId, ruleId, head.publishedVersion) : undefined,
-    ]);
+    const latest = await this.getVersion(storeId, ruleId, head.latestVersion);
     // Checked again, because the engine may have changed since the draft was saved
     validateDefinition(latest);
 
+    const { counted, update } = limitChange(head.counted ?? {}, latest.limits);
     const next: RuleHead = {
       ...head,
       status: 'LIVE',
+      counted,
       revision: revision + 1,
       publishedVersion: head.latestVersion,
       updatedAt: this.now().toISOString(),
       updatedBy: actor,
     };
-    const counters = limitChange(published?.limits, latest.limits);
     await this.write(
       [
         this.replaceHead(storeId, next, revision),
@@ -187,8 +187,8 @@ export class RuleStore {
           },
         },
         this.bumpLiveMarker(storeId),
-        ...(counters !== undefined
-          ? [{ Update: { TableName: this.tables.usage, Key: keys.ruleTotal(storeId, ruleId), ...counters } }]
+        ...(update !== undefined
+          ? [{ Update: { TableName: this.tables.usage, Key: keys.ruleTotal(storeId, ruleId), ...update } }]
           : []),
       ],
       () => this.revisionConflict(ruleId),

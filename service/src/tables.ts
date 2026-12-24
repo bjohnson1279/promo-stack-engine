@@ -27,20 +27,49 @@ export const keys = {
     PK: `STORE#${storeId}#CUSTOMER#${customerId}`,
     SK: `RULE#${ruleId}`,
   }),
+  checkout: (storeId: string, checkoutId: string) => ({ PK: `STORE#${storeId}#CHECKOUT#${checkoutId}`, SK: 'STATE' }),
+  checkoutHistory: (storeId: string, checkoutId: string, version: number) => ({
+    PK: `STORE#${storeId}#CHECKOUT#${checkoutId}`,
+    SK: `V#${String(version).padStart(7, '0')}`,
+  }),
 } as const;
 
-function tableDefinition(TableName: string): CreateTableCommandInput {
+/** Finds holds by expiry time, across stores. Only checkouts with an active hold set `heldBucket`. */
+export const HELD_INDEX = 'held-by-expiry';
+export const HELD_BUCKET = 'HELD';
+
+function tableDefinition(TableName: string, withHeldIndex: boolean): CreateTableCommandInput {
   return {
     TableName,
     BillingMode: 'PAY_PER_REQUEST',
     AttributeDefinitions: [
       { AttributeName: 'PK', AttributeType: 'S' },
       { AttributeName: 'SK', AttributeType: 'S' },
+      ...(withHeldIndex
+        ? [
+            { AttributeName: 'heldBucket', AttributeType: 'S' as const },
+            { AttributeName: 'expiresAt', AttributeType: 'S' as const },
+          ]
+        : []),
     ],
     KeySchema: [
       { AttributeName: 'PK', KeyType: 'HASH' },
       { AttributeName: 'SK', KeyType: 'RANGE' },
     ],
+    ...(withHeldIndex
+      ? {
+          GlobalSecondaryIndexes: [
+            {
+              IndexName: HELD_INDEX,
+              KeySchema: [
+                { AttributeName: 'heldBucket', KeyType: 'HASH' },
+                { AttributeName: 'expiresAt', KeyType: 'RANGE' },
+              ],
+              Projection: { ProjectionType: 'INCLUDE', NonKeyAttributes: ['storeId', 'checkoutId'] },
+            },
+          ],
+        }
+      : {}),
   };
 }
 
@@ -48,7 +77,7 @@ function tableDefinition(TableName: string): CreateTableCommandInput {
 export async function createLocalTables(client: DynamoDBClient, tables: TableNames): Promise<void> {
   for (const name of [tables.rules, tables.usage]) {
     try {
-      await client.send(new CreateTableCommand(tableDefinition(name)));
+      await client.send(new CreateTableCommand(tableDefinition(name, name === tables.usage)));
     } catch (error) {
       if (!(error instanceof ResourceInUseException)) {
         throw error;

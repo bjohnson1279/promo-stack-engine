@@ -269,7 +269,7 @@ An evaluation that would need to compare more than 256 combinations is a validat
 - All 4xx/5xx responses return RFC 7807 `application/problem+json` payloads.
 
 ### Promo service (`service/`)
-The engine takes its rules with every request and remembers nothing. The [promo service](service/README.md) stores rules, publishes them, and prices carts within usage limits and budgets. It is a separate package in this repository, and the engine never imports from it.
+The engine takes its rules with every request and remembers nothing. The [promo service](service/README.md) stores rules, publishes them, prices carts, and enforces usage limits and budgets at checkout. It is a separate package in this repository, and the engine never imports from it.
 
 ## Sample Payloads
 

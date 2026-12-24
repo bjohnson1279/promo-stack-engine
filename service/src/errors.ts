@@ -4,7 +4,14 @@ export type ServiceErrorCode =
   | 'REVISION_CONFLICT'
   | 'NOTHING_TO_PUBLISH'
   | 'NOT_LIVE'
-  | 'INVALID_RULE';
+  | 'INVALID_RULE'
+  | 'CHECKOUT_NOT_FOUND'
+  | 'PRICE_CHANGED'
+  | 'HOLD_EXPIRED'
+  | 'HOLD_CHANGED'
+  | 'CHECKOUT_CONFIRMED'
+  | 'CHECKOUT_RELEASED'
+  | 'BUSY';
 
 const STATUS: Record<ServiceErrorCode, { status: number; title: string }> = {
   RULE_NOT_FOUND: { status: 404, title: 'Not Found' },
@@ -13,6 +20,13 @@ const STATUS: Record<ServiceErrorCode, { status: number; title: string }> = {
   NOTHING_TO_PUBLISH: { status: 409, title: 'Conflict' },
   NOT_LIVE: { status: 409, title: 'Conflict' },
   INVALID_RULE: { status: 422, title: 'Unprocessable Entity' },
+  CHECKOUT_NOT_FOUND: { status: 404, title: 'Not Found' },
+  PRICE_CHANGED: { status: 409, title: 'Conflict' },
+  HOLD_EXPIRED: { status: 409, title: 'Conflict' },
+  HOLD_CHANGED: { status: 409, title: 'Conflict' },
+  CHECKOUT_CONFIRMED: { status: 409, title: 'Conflict' },
+  CHECKOUT_RELEASED: { status: 409, title: 'Conflict' },
+  BUSY: { status: 503, title: 'Service Unavailable' },
 };
 
 /** A request the service understood but refuses. */
@@ -23,6 +37,8 @@ export class ServiceError extends Error {
   constructor(
     public readonly code: ServiceErrorCode,
     message: string,
+    /** Added to the response body, next to the problem fields. */
+    public readonly extra: Readonly<Record<string, unknown>> = {},
   ) {
     super(message);
     this.name = 'ServiceError';

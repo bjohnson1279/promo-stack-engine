@@ -11,12 +11,12 @@ import {
   sendProblem,
 } from 'promo-stack-engine';
 import { z } from 'zod';
+import { CheckoutService } from './checkout.js';
 import { LimitsSchema, RuleIdSchema, StoredRuleSchema, type RuleDefinition } from './definition.js';
 import { ServiceError } from './errors.js';
-import { priceCart, visibleRejections } from './quote.js';
 import { LiveRulesCache, RuleStore, type Caller, type RuleHead } from './rule-store.js';
 import type { TableNames } from './tables.js';
-import { UsageStore } from './usage-store.js';
+import { leftOfLimits, UsageStore } from './usage-store.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -39,6 +39,7 @@ export interface AppOptions {
 
 const PROBLEM_BASE_URI = 'https://promo-stack-engine.dev/problems';
 const BODY_LIMIT_BYTES = 256 * 1024;
+const MAX_HELD_LINES = 300;
 
 const RevisionSchema = z.number().int().positive();
 const RuleParams = z.object({ ruleId: RuleIdSchema });
@@ -46,9 +47,35 @@ const DefinitionSchema = z.strictObject({ rule: StoredRuleSchema, limits: Limits
 
 // Strict, so a misspelled field such as "code" is an error instead of a silently missing discount
 const cartFields = PromoEvaluationInputSchema.omit({ asOf: true, rules: true, customer: true }).shape;
-const QuoteSchema = z.strictObject({
+const checkoutCartFields = {
   ...cartFields,
   customer: CustomerDetailsSchema.extend({ id: z.string().min(1).max(256).optional() }).optional(),
+};
+const CheckoutIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9._-]{1,128}$/, 'Must be 1 to 128 letters, digits, dots, dashes, or underscores');
+const CheckoutParams = z.object({ checkoutId: CheckoutIdSchema });
+const QuoteSchema = z.strictObject({
+  ...checkoutCartFields,
+  /** Set it once the checkout has a hold, so that its own hold does not count against it. */
+  checkoutId: CheckoutIdSchema.optional(),
+});
+const HoldSchema = z.strictObject({
+  ...checkoutCartFields,
+  // The cart and its quote are stored in one database item, which holds at most 400 KB
+  items: cartFields.items.max(MAX_HELD_LINES),
+  expected: z.strictObject({
+    grandTotal: cartFields.shippingCost,
+    earnedGifts: z
+      .array(
+        z.strictObject({
+          ruleId: z.string().optional(),
+          sku: z.string().min(1),
+          quantity: z.number().int().positive(),
+        }),
+      )
+      .default([]),
+  }),
 });
 const PreviewSchema = z.strictObject({
   ...cartFields,
@@ -57,12 +84,19 @@ const PreviewSchema = z.strictObject({
   asOf: PromoEvaluationInputSchema.shape.asOf.optional(),
 });
 
-export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
-  const now = options.now ?? (() => new Date());
-  const db = DynamoDBDocumentClient.from(options.client, { marshallOptions: { removeUndefinedValues: true } });
-  const rules = new RuleStore(db, options.tables, now);
-  const usage = new UsageStore(db, options.tables);
+export type ServiceOptions = Pick<AppOptions, 'client' | 'tables' | 'now'>;
+
+/** The service without its HTTP layer, for jobs such as expiring holds. */
+export function buildServices({ client, tables, now = () => new Date() }: ServiceOptions) {
+  const db = DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
+  const rules = new RuleStore(db, tables, now);
+  const usage = new UsageStore(db, tables);
   const live = new LiveRulesCache(rules);
+  return { now, rules, usage, live, checkouts: new CheckoutService(db, tables, live, usage, now) };
+}
+
+export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
+  const { now, rules, usage, live, checkouts } = buildServices(options);
 
   const app = Fastify({ logger: options.logger ?? false, bodyLimit: BODY_LIMIT_BYTES });
   app.setValidatorCompiler(validatorCompiler);
@@ -89,14 +123,17 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       }
       return sendProblem(
         reply,
-        createProblemDetails({
-          type: `${PROBLEM_BASE_URI}/${error.code.toLowerCase().replaceAll('_', '-')}`,
-          title: error.title,
-          status: error.status,
-          detail: error.message,
-          instance: request.url,
-          errors: [{ field: 'rule', message: error.message, code: error.code }],
-        }),
+        {
+          ...error.extra,
+          ...createProblemDetails({
+            type: `${PROBLEM_BASE_URI}/${error.code.toLowerCase().replaceAll('_', '-')}`,
+            title: error.title,
+            status: error.status,
+            detail: error.message,
+            instance: request.url,
+            errors: [{ field: 'request', message: error.message, code: error.code }],
+          }),
+        },
       );
     });
 
@@ -107,6 +144,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     });
 
     const describeRule = async (storeId: string, head: RuleHead) => {
+      const { counted: _counted, ...view } = head;
       const { latestVersion, publishedVersion } = head;
       const [latest, published, left] = await Promise.all([
         rules.getVersion(storeId, head.ruleId, latestVersion),
@@ -115,14 +153,15 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
           : undefined,
         usage.getTotal(storeId, head.ruleId),
       ]);
-      return { ...head, latest, published: publishedVersion === latestVersion ? latest : (published ?? null), left };
+      const current = publishedVersion === latestVersion ? latest : (published ?? null);
+      return { ...view, latest, published: current, left: leftOfLimits(left, current?.limits) };
     };
 
     const v1 = scope.withTypeProvider<ZodTypeProvider>();
 
     v1.get('/v1/rules', async (request) => {
       const { storeId } = request.caller;
-      return { rules: await rules.list(storeId) };
+      return { rules: (await rules.list(storeId)).map(({ counted: _counted, ...head }) => head) };
     });
 
     v1.post('/v1/rules', { schema: { body: DefinitionSchema } }, async (request, reply) => {
@@ -188,18 +227,34 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     );
 
     v1.post('/v1/quotes', { schema: { body: QuoteSchema } }, async (request) => {
-      const { storeId } = request.caller;
-      // The time is the server's, so a caller cannot reach an offer that is over
-      const cart = { ...request.body, asOf: now().toISOString() };
-      const definitions = await live.get(storeId);
-      const { result, unavailable } = await priceCart(cart, definitions, {
-        getTotal: (ruleId) => usage.getTotal(storeId, ruleId),
-        getCustomerUses: (customerId, ruleId) => usage.getCustomerUses(storeId, customerId, ruleId),
-      });
-      // The audit trail names every live rule, so it stays here
-      const { auditTrail: _auditTrail, ...totals } = result;
-      return { ...totals, rejectedPromos: visibleRejections(result, definitions, cart.codes), unavailable };
+      const { checkoutId, ...cart } = request.body;
+      return checkouts.quote(request.caller.storeId, cart, checkoutId);
     });
+
+    v1.put(
+      '/v1/checkouts/:checkoutId/hold',
+      { schema: { params: CheckoutParams, body: HoldSchema } },
+      async (request) => {
+        const { caller } = request;
+        const { expected, ...cart } = request.body;
+        const held = await checkouts.hold(caller, request.params.checkoutId, { cart, expected });
+        request.log.info({ ...caller, checkoutId: held.checkoutId, revision: held.revision }, 'Checkout held');
+        return held;
+      },
+    );
+
+    for (const action of ['confirm', 'release'] as const) {
+      v1.post(
+        `/v1/checkouts/:checkoutId/${action}`,
+        { schema: { params: CheckoutParams, body: z.strictObject({ revision: RevisionSchema }) } },
+        async (request) => {
+          const { caller } = request;
+          const view = await checkouts[action](caller, request.params.checkoutId, request.body.revision);
+          request.log.info({ ...caller, checkoutId: view.checkoutId, revision: view.revision }, `Checkout ${action}`);
+          return view;
+        },
+      );
+    }
   });
 
   return app;
