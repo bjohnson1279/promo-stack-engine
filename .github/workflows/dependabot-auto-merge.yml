@@ -85,6 +85,13 @@ jobs:
           npm test -w service
           npm run build -w service
 
+      - name: Verify the AWS setup
+        if: steps.eligibility.outputs.eligible == 'true'
+        run: |
+          npm run typecheck -w infra
+          npm test -w infra
+          npm run synth -w infra
+
       - name: Approve and enable auto-merge (squash)
         if: steps.eligibility.outputs.eligible == 'true'
         env:

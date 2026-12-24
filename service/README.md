@@ -2,7 +2,7 @@
 
 Stores promo rules, publishes them, prices carts with [`promo-stack-engine`](../README.md), and enforces usage limits and budgets at checkout.
 
-**Not ready to deploy.** Callers are not authenticated yet, and there is no AWS setup. Both are later steps.
+**Not deployed.** The [AWS setup](../infra/README.md) exists as code only.
 
 ## Run it locally
 
@@ -16,7 +16,7 @@ npm test -w service
 npm run dev -w service                              # http://127.0.0.1:3001
 ```
 
-The dev server treats every request as one fixed user. It listens on 127.0.0.1 only and refuses any database that is not on this machine. The local database is in memory, so stopping its container clears it.
+The dev server treats every request as one fixed user who may do everything. It listens on 127.0.0.1 only and refuses any database that is not on this machine. The local database is in memory, so stopping its container clears it.
 
 ## Endpoints
 
@@ -35,6 +35,22 @@ The dev server treats every request as one fixed user. It listens on 127.0.0.1 o
 | `POST /v1/checkouts/{id}/release` | Gives them back |
 
 Errors are RFC 7807 problems, the same as the engine's.
+
+### Who may call what
+
+In AWS, every call needs an access token from Cognito. API Gateway checks its signature, expiry, and scope, and the service then checks the caller again.
+
+| Caller | Token | May |
+| --- | --- | --- |
+| Checkout backend | Client credentials, scope `promo/quote` | Quote |
+| Checkout backend | Client credentials, scope `promo/redeem` | Hold, confirm, and release |
+| Viewer | Sign-in, scope `promo/admin` | Read rules and what is left of their limits |
+| Editor | The same | Also create, edit, and preview rules |
+| Publisher | The same | Also publish and pause |
+
+- An editor can write limits into a draft. They take effect only when a publisher publishes it.
+- The token's app client decides the store. A store in the request is never read.
+- 401 `UNAUTHENTICATED` means the token is of the wrong kind, and 403 `FORBIDDEN` means the caller lacks the right for this call. API Gateway answers 401 or 403 itself, without a problem body, when the token fails its check.
 
 ### Rules and limits
 
@@ -133,13 +149,15 @@ The answer has `status`, `expiresAt`, the `quote`, and a `revision`. Send that b
 - `usage-store.ts`: the counters
 - `quote.ts`: pricing within the limits, with no database code
 - `checkout.ts`: hold, confirm, release, and expiry
+- `access.ts`: who may call each route, and how a token becomes a caller
 - `app.ts`: the HTTP routes. `identify` works out who is calling, and has no default
+- `lambda-api.ts`, `lambda-expiry.ts`: the entry points of the Lambda functions
 - `tables.ts`: table names and keys. Every key starts with the store, so stores never see each other's data
 
 Publishing writes the rule, its counters, and a version marker in one DynamoDB transaction. Each quote reads the marker and reloads the rules only when it has moved, so a publish or pause reaches the next quote.
 
 A checkout, its counters, and a history row change in one transaction too, and the write that takes a use checks that there is one left. Two checkouts can never both take the last use.
 
-`expireHolds()` gives back the holds that ran out, across all stores. The dev server runs it every minute. A deployment needs a schedule for it.
+`expireHolds()` gives back the holds that ran out, across all stores. The dev server runs it every minute, and so does a schedule in AWS.
 
 Not built yet: a check that the counters match the history, and removal of old checkouts.

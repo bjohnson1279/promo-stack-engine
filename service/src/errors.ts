@@ -11,7 +11,9 @@ export type ServiceErrorCode =
   | 'HOLD_CHANGED'
   | 'CHECKOUT_CONFIRMED'
   | 'CHECKOUT_RELEASED'
-  | 'BUSY';
+  | 'BUSY'
+  | 'UNAUTHENTICATED'
+  | 'FORBIDDEN';
 
 const STATUS: Record<ServiceErrorCode, { status: number; title: string }> = {
   RULE_NOT_FOUND: { status: 404, title: 'Not Found' },
@@ -27,6 +29,8 @@ const STATUS: Record<ServiceErrorCode, { status: number; title: string }> = {
   CHECKOUT_CONFIRMED: { status: 409, title: 'Conflict' },
   CHECKOUT_RELEASED: { status: 409, title: 'Conflict' },
   BUSY: { status: 503, title: 'Service Unavailable' },
+  UNAUTHENTICATED: { status: 401, title: 'Unauthorized' },
+  FORBIDDEN: { status: 403, title: 'Forbidden' },
 };
 
 /** A request the service understood but refuses. */

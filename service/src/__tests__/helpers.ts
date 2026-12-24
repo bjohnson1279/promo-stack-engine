@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import type { FastifyInstance } from 'fastify';
+import { ROUTES, type Permission } from '../access.js';
 import { buildApp } from '../app.js';
 import { createLocalTables, keys } from '../tables.js';
 
@@ -44,13 +45,13 @@ export interface Harness {
 }
 
 /** An app on its own store, so that tests never see each other's rules. */
-export async function startApp(options: { storeId?: string; now?: () => Date } = {}): Promise<Harness> {
+export async function startApp(options: { storeId?: string; now?: () => Date; permissions?: readonly Permission[] } = {}): Promise<Harness> {
   await createLocalTables(client, tables);
   const storeId = options.storeId ?? `store-${randomUUID()}`;
   const app = await buildApp({
     client,
     tables,
-    identify: () => ({ storeId, actor: 'brenda' }),
+    identify: () => ({ storeId, actor: 'brenda', permissions: options.permissions ?? Object.values(ROUTES) }),
     now: options.now ?? (() => new Date(NOW)),
   });
   const call = async (method: 'GET' | 'POST' | 'PUT', path: string, payload?: object) => {

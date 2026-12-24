@@ -269,7 +269,7 @@ An evaluation that would need to compare more than 256 combinations is a validat
 - All 4xx/5xx responses return RFC 7807 `application/problem+json` payloads.
 
 ### Promo service (`service/`)
-The engine takes its rules with every request and remembers nothing. The [promo service](service/README.md) stores rules, publishes them, prices carts, and enforces usage limits and budgets at checkout. It is a separate package in this repository, and the engine never imports from it.
+The engine takes its rules with every request and remembers nothing. The [promo service](service/README.md) stores rules, publishes them, prices carts, and enforces usage limits and budgets at checkout. It is a separate package in this repository, and the engine never imports from it. Its [AWS setup](infra/README.md) is CDK code in `infra/`, and is not deployed.
 
 ## Sample Payloads
 
@@ -408,6 +408,6 @@ docker compose --profile test run --rm test
 ```
 
 ## CI & Security Automation
-- **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 22 and 24 for pushes and PRs to `main`. A second job tests the [promo service](service/README.md) against a local DynamoDB.
+- **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 22 and 24 for pushes and PRs to `main`. A second job tests the [promo service](service/README.md) against a local DynamoDB. A third synthesizes its [AWS setup](infra/README.md), with no AWS account.
 - **Dependabot Alerts & Auto-Merge** (`.github/dependabot.yml` + `.github/workflows/dependabot-auto-merge.yml`): Weekly grouped minor/patch updates for `npm` (including a coordinated `zod-ecosystem` group) and `github-actions`, plus Dependabot security alert PRs. Automatically verifies (`typecheck`, `test`, `build`), approves, and enables squash auto-merge once all checks pass (non-security major updates are never auto-merged).
 - **Default-Branch PR Sync** (`.github/workflows/dependabot-update-prs.yml`): Automatically comments `@dependabot rebase` on open Dependabot PRs targeting `main` whenever `main` is updated.

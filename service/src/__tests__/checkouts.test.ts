@@ -417,7 +417,7 @@ describe('transaction conflicts', () => {
       },
       { step: 'initialize' },
     );
-    const app = await buildApp({ client: flaky, tables, identify: () => ({ storeId: h.storeId, actor: 'a' }), now: () => now });
+    const app = await buildApp({ client: flaky, tables, identify: () => ({ storeId: h.storeId, actor: 'a', permissions: ['redeem'] }), now: () => now });
     const res = await app.inject({ method: 'PUT', url: '/v1/checkouts/c1/hold', payload: cart(priced('90.00')) });
     return { status: res.statusCode, body: res.json(), calls };
   };

@@ -11,6 +11,7 @@ import {
   sendProblem,
 } from 'promo-stack-engine';
 import { z } from 'zod';
+import { ROUTES, type Identity, type Permission } from './access.js';
 import { CheckoutService } from './checkout.js';
 import { LimitsSchema, RuleIdSchema, StoredRuleSchema, type RuleDefinition } from './definition.js';
 import { ServiceError } from './errors.js';
@@ -23,16 +24,19 @@ declare module 'fastify' {
     /** Set before any route under /v1 runs. */
     caller: Caller;
   }
+  interface FastifyContextConfig {
+    permission?: Permission;
+  }
 }
 
 export interface AppOptions {
   readonly client: DynamoDBClient;
   readonly tables: TableNames;
   /**
-   * Works out the caller from verified credentials. There is no default, so the
-   * service cannot start without someone deciding how callers are identified.
+   * Works out the caller, and what they may do, from verified credentials. There is no
+   * default, so the service cannot start without someone deciding how callers are identified.
    */
-  readonly identify: (request: FastifyRequest) => Caller | Promise<Caller>;
+  readonly identify: (request: FastifyRequest) => Identity | Promise<Identity>;
   readonly now?: () => Date;
   readonly logger?: FastifyServerOptions['logger'];
 }
@@ -140,7 +144,21 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     // Runs before the body is read, so an unknown caller learns nothing from validation errors
     scope.decorateRequest('caller');
     scope.addHook('onRequest', async (request) => {
-      request.caller = await options.identify(request);
+      const { permissions, ...caller } = await options.identify(request);
+      const { permission } = request.routeOptions.config;
+      if (permission === undefined || !permissions.includes(permission)) {
+        throw new ServiceError('FORBIDDEN', 'You may not do this');
+      }
+      request.caller = caller;
+    });
+    scope.addHook('onRoute', (route) => {
+      // Fastify answers HEAD for every GET, with the same handler
+      const method = route.method === 'HEAD' ? 'GET' : String(route.method);
+      const permission = (ROUTES as Record<string, Permission>)[`${method} ${route.url}`];
+      if (permission === undefined) {
+        throw new Error(`${method} ${route.url} is not in ROUTES, so nobody would be allowed to call it`);
+      }
+      route.config = { ...route.config, permission };
     });
 
     const describeRule = async (storeId: string, head: RuleHead) => {
