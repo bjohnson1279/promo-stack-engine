@@ -87,6 +87,8 @@ export const PromoRuleSchema = z.object({
   effect: PromoEffectSchema,
 });
 
+export const PromoSelectionSchema = z.enum(['PRIORITY', 'BEST_DEAL']);
+
 export const PromoEvaluationInputSchema = z.object({
   market: z.string().min(1),
   currency: CurrencyCodeSchema,
@@ -94,6 +96,7 @@ export const PromoEvaluationInputSchema = z.object({
   items: z.array(CartItemSchema),
   shippingCost: MoneySchema,
   codes: z.array(z.string().min(1)).optional(),
+  selection: PromoSelectionSchema.optional(),
   rules: z.array(PromoRuleSchema),
 });
 
@@ -104,6 +107,7 @@ export const PromoDiffInputSchema = z.object({
   items: z.array(CartItemSchema),
   shippingCost: MoneySchema,
   codes: z.array(z.string().min(1)).optional(),
+  selection: PromoSelectionSchema.optional(),
   legacyRules: z.array(PromoRuleSchema),
   candidateRules: z.array(PromoRuleSchema),
 });

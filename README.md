@@ -21,12 +21,12 @@ flowchart LR
 ### Zero-I/O Domain Boundary (`src/domain/`)
 Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No HTTP, database, filesystem (`fs`), environment reads, or wall-clock (`Date.now()`) calls exist in domain logic — evaluation time is passed explicitly via `asOf`.
 
-- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
+- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `ItemSelector`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
 - **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic ASCII SKU ascending tie-breaking.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
-  3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement. Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
+  3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount never blocks a later one.
   4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `BOGO`, `FREE_SHIPPING`). Each cart unit can take part in only one BOGO offer, priced net of any earlier discounts.
   5. `ZERO_FLOOR_CLAMP` — Non-negative line/shipping floor enforcement and final audit summary.
 
@@ -50,6 +50,16 @@ Any rule can set `appliesTo` and `excludes`. Each lists `skus`, `categories`, an
 - `FREE_SHIPPING` covers all shipping when the cart holds at least one targeted item.
 - `minSubtotal` is still checked against the whole cart.
 - A rule that targets nothing in the cart is rejected with `NO_ELIGIBLE_ITEMS`. A selector with no values is a validation error.
+
+### Choosing between conflicting rules
+The optional `selection` input decides which rules win when they cannot all apply. It works on both `evaluate` and `diff`, where it covers both rule sets.
+
+- `PRIORITY` (default): the first rule in priority order wins, even if a later one saves more.
+- `BEST_DEAL`: the combination with the largest total discount wins, counting items and shipping. It respects `exclusivityGroup`, `stackable: false`, and the one-BOGO-per-unit limit.
+
+With `BEST_DEAL`, the chosen rules still apply in priority order, and a tie keeps the `PRIORITY` outcome. When the choice differs from priority order, the audit trail has a `SELECT` entry with both savings. Losing rules are rejected with `EXCLUSIVITY_CONFLICT` and the `conflictingRuleId` that beat them.
+
+An evaluation that would need to compare more than 256 combinations is a validation error (422). Combinations multiply across groups, so five groups of three competing rules make 243. Rules that give this cart no discount are not counted.
 
 ### Fastify REST API (`src/api/`)
 - `GET /health` — Service health probe.

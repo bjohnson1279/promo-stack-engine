@@ -16,6 +16,7 @@ export {
   type PromoEvaluationInput,
   type PromoEvaluationResult,
   type PromoRule,
+  type PromoSelection,
   type RejectedPromo,
   type RejectionReason,
 } from './domain/types.js';
