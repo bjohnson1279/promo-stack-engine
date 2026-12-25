@@ -21,6 +21,7 @@ export const SignedMoneySchema = z.object({
 });
 
 export const CartItemSchema = z.object({
+  lineId: z.string().min(1).optional(),
   sku: z.string().min(1),
   quantity: z.number().int().positive(),
   unitPrice: MoneySchema,
@@ -259,6 +260,7 @@ export const AuditEntrySchema = z.object({
 });
 
 export const LineItemAdjustmentSchema = z.object({
+  lineId: z.string(),
   sku: z.string(),
   quantity: z.number().int().positive(),
   originalSubtotal: MoneySchema,
@@ -301,6 +303,7 @@ export const PromoEvaluationResultSchema = z.object({
 });
 
 export const LineItemDiffDeltaSchema = z.object({
+  lineId: z.string(),
   sku: z.string(),
   legacyFinalSubtotal: MoneySchema,
   candidateFinalSubtotal: MoneySchema,

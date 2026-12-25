@@ -90,7 +90,7 @@ The engine's [rule set check](../README.md#checking-a-rule-set) runs on every cr
 
 ### Quotes
 
-Send the cart as you would to the engine, without `rules` or `asOf`. The service uses its live rules and its own clock. `customer.id` is your internal ID, and counts uses per customer.
+Send the cart as you would to the engine, without `rules` or `asOf`. The service uses its live rules and its own clock. `customer.id` is your internal ID, and counts uses per customer. A SKU on several lines needs a [`lineId`](../README.md#cart-lines) on each.
 
 ```json
 {

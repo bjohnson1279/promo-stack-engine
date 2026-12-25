@@ -1721,6 +1721,121 @@ describe('free gifts', () => {
   });
 });
 
+describe('several lines with the same SKU', () => {
+  const usd = (amount: string): Money => ({ amount, currency: 'USD' });
+  const line = (lineId: string, sku: string, quantity: number, price: string, extra: Partial<CartItem> = {}): CartItem => ({
+    lineId, sku, quantity, unitPrice: usd(price), ...extra,
+  });
+  const rule = (effect: PromoRule['effect'], extra: Partial<PromoRule> = {}): PromoRule => ({
+    id: 'R', name: 'rule', priority: 1, stackable: true, effect, ...extra,
+  });
+  const run = (items: CartItem[], ...rules: PromoRule[]) => calculate(makeBaseInput({ items, rules }));
+  const discounts = (result: ReturnType<typeof calculate>) =>
+    Object.fromEntries(
+      result.lineItems.filter((l) => l.totalDiscount.amount !== '0.00').map((l) => [l.lineId, l.totalDiscount.amount]),
+    );
+
+  it('needs a different lineId for each line of a SKU', () => {
+    const tote = { sku: 'TOTE', quantity: 1, unitPrice: usd('25.00') };
+    expect(() => run([tote, tote])).toThrow(/Duplicate cart line "TOTE"/);
+    expect(() => run([line('1', 'TOTE', 1, '25.00'), line('1', 'BAG', 1, '9.00')])).toThrow(/Duplicate cart line "1"/);
+    // A line without a lineId goes by its SKU
+    expect(() => run([tote, line('TOTE', 'BAG', 1, '9.00')])).toThrow(DomainValidationError);
+    expect(() => run([line(' ', 'BAG', 1, '9.00')])).toThrow(DomainValidationError);
+  });
+
+  it('reports each line by its lineId, or by its SKU without one', () => {
+    const result = run([line('2', 'TOTE', 1, '0.00'), { sku: 'BAG', quantity: 1, unitPrice: usd('9.00') }, line('1', 'TOTE', 1, '25.00')]);
+    expect(result.lineItems.map(({ lineId, sku }) => [lineId, sku])).toEqual([
+      ['BAG', 'BAG'], ['1', 'TOTE'], ['2', 'TOTE'],
+    ]);
+  });
+
+  it('gives the same result whatever the order of the lines', () => {
+    const items = [line('1', 'A', 1, '10.00'), line('2', 'A', 1, '10.00'), line('3', 'A', 1, '10.00')];
+    const ten = rule({ type: 'FIXED_OFF_ORDER', amount: usd('10.00') });
+    const result = run(items, ten);
+    expect(discounts(result)).toEqual({ 1: '3.34', 2: '3.33', 3: '3.33' });
+    expect(run([...items].reverse(), ten)).toEqual(result);
+  });
+
+  it('changes evaluationId for a lineId, but not for one that repeats the SKU', () => {
+    const plain = { sku: 'A', quantity: 1, unitPrice: usd('10.00') };
+    expect(run([{ ...plain, lineId: 'A' }]).evaluationId).toBe(run([plain]).evaluationId);
+    expect(run([{ ...plain, lineId: '1' }]).evaluationId).not.toBe(run([plain]).evaluationId);
+  });
+
+  it('adds the lines of a SKU together in the audit trail', () => {
+    const result = run([line('1', 'A', 1, '10.00'), line('2', 'A', 3, '10.00')], rule({ type: 'PERCENT_OFF_ORDER', percent: '10' }));
+    expect(result.auditTrail.find(({ action }) => action === 'APPLY')?.skuAllocations).toEqual({ A: usd('4.00') });
+  });
+
+  it('counts all lines of a SKU toward a quantity tier, but not a gift at 0.00', () => {
+    const tiers = rule({ type: 'TIERED_QUANTITY', tiers: [{ minQuantity: 3, percent: '10' }] });
+    expect(discounts(run([line('1', 'A', 1, '10.00'), line('2', 'A', 2, '10.00')], tiers))).toEqual({ 1: '1.00', 2: '2.00' });
+    expect(discounts(run([line('1', 'A', 2, '10.00'), line('gift', 'A', 1, '0.00')], tiers))).toEqual({});
+  });
+
+  it('takes a fixed amount off every unit on every line', () => {
+    const five = rule({ type: 'FIXED_OFF_SKU', targetSkus: ['A'], amount: usd('5.00') });
+    expect(discounts(run([line('1', 'A', 1, '10.00'), line('2', 'A', 2, '3.00')], five))).toEqual({ 1: '5.00', 2: '6.00' });
+  });
+
+  it('counts lines together for a BOGO on one SKU, and discounts the cheapest unit', () => {
+    const bogo = rule({ type: 'BOGO', buySku: 'A', buyQuantity: 2, getSku: 'A', getQuantity: 1 });
+    expect(discounts(run([line('1', 'A', 1, '12.00'), line('2', 'A', 1, '10.00'), line('3', 'A', 1, '11.00')], bogo))).toEqual({ 2: '10.00' });
+    expect(discounts(run([line('1', 'A', 2, '12.00'), line('gift', 'A', 1, '0.00')], bogo))).toEqual({});
+  });
+
+  it('counts lines together for a BOGO across two SKUs', () => {
+    const bogo = rule({ type: 'BOGO', buySku: 'A', buyQuantity: 2, getSku: 'B', getQuantity: 1 });
+    const items = [line('1', 'A', 1, '10.00'), line('2', 'A', 1, '10.00'), line('3', 'B', 1, '8.00'), line('4', 'B', 1, '6.00'), line('gift', 'B', 1, '0.00')];
+    expect(discounts(run(items, bogo))).toEqual({ 4: '6.00' });
+  });
+
+  describe('in a bundle', () => {
+    const bundle = (price: string) =>
+      rule({ type: 'BUNDLE', items: [{ sku: 'A', quantity: 2 }, { sku: 'B', quantity: 1 }], price: usd(price) });
+
+    it('completes a set from several lines, dearest units first', () => {
+      const items = [line('1', 'A', 1, '10.00'), line('2', 'A', 1, '20.00'), line('3', 'A', 1, '20.00'), line('4', 'B', 1, '10.00')];
+      // 20.00 + 20.00 + 10.00 for 40.00
+      expect(discounts(run(items, bundle('40.00')))).toEqual({ 2: '4.00', 3: '4.00', 4: '2.00' });
+    });
+
+    it('stops before a set that costs more than its items', () => {
+      const items = [line('1', 'A', 2, '20.00'), line('2', 'A', 2, '5.00'), line('3', 'B', 2, '10.00')];
+      const result = run(items, bundle('40.00'));
+      expect(result.totalItemDiscount.amount).toBe('10.00');
+      expect(discounts(result)).toEqual({ 1: '8.00', 3: '2.00' });
+    });
+
+    it('does not let a gift complete a set', () => {
+      const items = [line('1', 'A', 4, '20.00'), line('2', 'B', 1, '10.00'), line('gift', 'B', 1, '0.00')];
+      expect(run(items, bundle('30.00')).totalItemDiscount.amount).toBe('20.00');
+    });
+  });
+
+  it('keeps a paid tote and the free one it earned apart', () => {
+    const gift = rule({ type: 'FREE_GIFT', sku: 'TOTE', quantity: 1 }, { appliesTo: { skus: ['TOTE'] } });
+    const result = run([line('paid', 'TOTE', 1, '25.00'), line('gift', 'TOTE', 1, '0.00')], gift);
+    expect(result.earnedGifts).toEqual([{ ruleId: 'R', sku: 'TOTE', quantity: 1 }]);
+    expect(result.finalSubtotal.amount).toBe('25.00');
+  });
+
+  it('can exclude one line of a SKU by its tag', () => {
+    const items = [line('1', 'A', 1, '10.00', { tags: ['clearance'] }), line('2', 'A', 1, '10.00')];
+    const half = rule({ type: 'PERCENT_OFF_SKU', targetSkus: ['A'], percent: '50' }, { excludes: { tags: ['clearance'] } });
+    expect(discounts(run(items, half))).toEqual({ 2: '5.00' });
+  });
+
+  it('compares rule sets line by line in diff()', () => {
+    const { rules: _rules, ...base } = makeBaseInput({ items: [line('1', 'A', 1, '10.00'), line('2', 'A', 1, '30.00')] });
+    const { lineItemDeltas } = diff(base, [], [rule({ type: 'PERCENT_OFF_ORDER', percent: '10' })]);
+    expect(lineItemDeltas.map(({ lineId, delta }) => [lineId, delta.amount])).toEqual([['1', '-1.00'], ['2', '-3.00']]);
+  });
+});
+
 describe('best-deal selection', () => {
   const usd = (amount: string) => ({ amount, currency: 'USD' as const });
   const percentOff = (id: string, priority: number, percent: string, extra: Partial<PromoRule> = {}): PromoRule => ({
@@ -2064,6 +2179,7 @@ describe('diff()', () => {
     expect(comparison.removedRuleIds).toEqual(['LEGACY-10']);
     expect(comparison.lineItemDeltas).toEqual([
       {
+        lineId: 'SKU-A',
         sku: 'SKU-A',
         legacyFinalSubtotal: { amount: '90.00', currency: 'USD' },
         candidateFinalSubtotal: { amount: '80.00', currency: 'USD' },

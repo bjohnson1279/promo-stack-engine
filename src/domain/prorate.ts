@@ -1,6 +1,8 @@
 import { Decimal } from 'decimal.js';
 
 export interface ProrationTarget {
+  /** The key of this target's share. Defaults to the SKU. */
+  readonly lineId?: string;
   readonly sku: string;
   readonly weight: Decimal;
 }
@@ -16,7 +18,7 @@ function compareAscii(a: string, b: string): number {
  * method in integer cents, guaranteeing that:
  *   1. Every allocation is quantized to 2 decimal places (exact pennies).
  *   2. The sum of all allocations equals `totalDiscount` (rounded to 2 decimals) exactly.
- *   3. Remainder-penny ties are broken deterministically by SKU ascending (code-unit order).
+ *   3. Remainder-penny ties are broken deterministically by SKU, then line ID, ascending (code-unit order).
  */
 export function prorateLargestRemainder(
   totalDiscount: Decimal,
@@ -28,7 +30,7 @@ export function prorateLargestRemainder(
   }
 
   for (const target of targets) {
-    allocations.set(target.sku, new Decimal(0));
+    allocations.set(target.lineId ?? target.sku, new Decimal(0));
   }
 
   const totalCents = totalDiscount
@@ -49,22 +51,22 @@ export function prorateLargestRemainder(
   }
 
   const total = BigInt(totalCents.toFixed(0));
-  const entries = targets.map(({ sku }, i) => {
+  const entries = targets.map(({ sku, lineId = sku }, i) => {
     const product = total * units[i]!;
-    return { sku, cents: product / totalUnits, remainder: product % totalUnits };
+    return { sku, lineId, cents: product / totalUnits, remainder: product % totalUnits };
   });
   const remainingCents = Number(total - entries.reduce((sum, { cents }) => sum + cents, 0n));
 
-  // Largest remainder first, then SKU ascending. There are always fewer pennies left than entries
+  // Largest remainder first, then SKU and line ID ascending. There are always fewer pennies left than entries
   const byRemainder = [...entries].sort((a, b) =>
-    a.remainder === b.remainder ? compareAscii(a.sku, b.sku) : a.remainder > b.remainder ? -1 : 1,
+    a.remainder === b.remainder ? compareAscii(a.sku, b.sku) || compareAscii(a.lineId, b.lineId) : a.remainder > b.remainder ? -1 : 1,
   );
   for (const entry of byRemainder.slice(0, remainingCents)) {
     entry.cents += 1n;
   }
 
-  for (const { sku, cents } of entries) {
-    allocations.set(sku, new Decimal(cents.toString()).div(100));
+  for (const { lineId, cents } of entries) {
+    allocations.set(lineId, new Decimal(cents.toString()).div(100));
   }
 
   return allocations;
