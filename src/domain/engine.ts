@@ -228,8 +228,8 @@ function isInScope(line: WorkingLineItem, rule: PromoRule): boolean {
   );
 }
 
-/** The lines whose units count toward a BOGO_ANY rule. A gift listed at 0.00 is neither bought nor made free. */
-function bogoAnyLines<T extends WorkingLineItem>(lines: readonly T[], rule: PromoRule): T[] {
+/** The lines whose units count toward a BOGO_ANY or BUNDLE_ANY rule. A gift listed at 0.00 does not. */
+function paidLinesInScope<T extends WorkingLineItem>(lines: readonly T[], rule: PromoRule): T[] {
   return lines.filter((line) => isPaid(line) && isInScope(line, rule));
 }
 
@@ -245,17 +245,29 @@ function linesOfSku<T extends WorkingLineItem>(lines: readonly T[], sku: string)
 const countUnitsLeft = (lines: readonly WorkingLineItem[]): number =>
   lines.reduce((sum, line) => sum + line.offerUnitsLeft, 0);
 
-/** Picks units for a bundle, dearest first, so that lines with different prices save the shopper the most. */
-function pickDearestUnits<T extends WorkingLineItem>(lines: readonly T[], units: number): { line: T; units: number }[] {
+/** The order in which units go into a bundle, so that different prices save the shopper the most. */
+const sortDearestFirst = <T extends WorkingLineItem>(lines: readonly T[]): T[] =>
+  [...lines].sort((a, b) => b.listPrice.cmp(a.listPrice) || compareLines(a, b));
+
+/** Picks units for bundles from lines in the order given, after passing over the first `skip` units. */
+function pickUnits<T extends WorkingLineItem>(
+  lines: readonly T[],
+  units: number,
+  skip = 0,
+): { line: T; units: number }[] {
+  const picks: { line: T; units: number }[] = [];
+  let toSkip = skip;
   let left = units;
-  return [...lines]
-    .sort((a, b) => b.listPrice.cmp(a.listPrice) || compareLines(a, b))
-    .map((line) => {
-      const picked = Math.min(left, line.offerUnitsLeft);
-      left -= picked;
-      return { line, units: picked };
-    })
-    .filter((pick) => pick.units > 0);
+  for (const line of lines) {
+    const skipped = Math.min(toSkip, line.offerUnitsLeft);
+    const picked = Math.min(left, line.offerUnitsLeft - skipped);
+    toSkip -= skipped;
+    left -= picked;
+    if (picked > 0) {
+      picks.push({ line, units: picked });
+    }
+  }
+  return picks;
 }
 
 /** The largest number from 1 to `max` that passes, or 0. Every number below one that passes must pass too. */
@@ -295,6 +307,12 @@ function pickCheapestUnits(
     buyLeft -= buy;
     return { line, getUnits: get, buyUnits: buy };
   });
+}
+
+function validateMaxPerOrder(maxPerOrder: number | undefined, fieldName: string): void {
+  if (maxPerOrder !== undefined && (!Number.isInteger(maxPerOrder) || maxPerOrder <= 0)) {
+    throw new DomainValidationError(`${fieldName} must be a positive integer`);
+  }
 }
 
 function validateTierOrder(thresholds: readonly Decimal[], fieldName: string): void {
@@ -474,6 +492,13 @@ export function normalizeRules(rules: readonly PromoRule[]): PromoRule[] {
         parseNonNegativeDecimal(rule.effect.price.amount, `rules[${rule.id}].effect.price.amount`);
         break;
       }
+      case 'BUNDLE_ANY':
+        if (!Number.isInteger(rule.effect.quantity) || rule.effect.quantity <= 0) {
+          throw new DomainValidationError(`rules[${rule.id}].effect.quantity must be a positive integer`);
+        }
+        validateMaxPerOrder(rule.effect.maxPerOrder, `rules[${rule.id}].effect.maxPerOrder`);
+        parseNonNegativeDecimal(rule.effect.price.amount, `rules[${rule.id}].effect.price.amount`);
+        break;
       case 'BOGO':
       case 'BOGO_ANY':
         if (!Number.isInteger(rule.effect.buyQuantity) || rule.effect.buyQuantity <= 0) {
@@ -485,12 +510,8 @@ export function normalizeRules(rules: readonly PromoRule[]): PromoRule[] {
         if (rule.effect.discountPercent !== undefined) {
           parsePercentage(rule.effect.discountPercent, `rules[${rule.id}].effect.discountPercent`);
         }
-        if (
-          rule.effect.type === 'BOGO_ANY' &&
-          rule.effect.maxPerOrder !== undefined &&
-          (!Number.isInteger(rule.effect.maxPerOrder) || rule.effect.maxPerOrder <= 0)
-        ) {
-          throw new DomainValidationError(`rules[${rule.id}].effect.maxPerOrder must be a positive integer`);
+        if (rule.effect.type === 'BOGO_ANY') {
+          validateMaxPerOrder(rule.effect.maxPerOrder, `rules[${rule.id}].effect.maxPerOrder`);
         }
         break;
       case 'TIERED_SPEND': {
@@ -647,6 +668,7 @@ export function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyC
         : null;
     }
     case 'BUNDLE':
+    case 'BUNDLE_ANY':
       return rule.effect.price.currency !== cartCurrency
         ? `bundle price currency ${rule.effect.price.currency} does not match cart currency ${cartCurrency}`
         : null;
@@ -701,7 +723,13 @@ interface Tracking {
 }
 
 /** These price single units, and keep the unit values up to date themselves. */
-const UNIT_VALUE_EFFECTS: readonly PromoEffect['type'][] = ['BOGO', 'BOGO_ANY', 'BUNDLE', 'FIXED_OFF_SKU'];
+const UNIT_VALUE_EFFECTS: readonly PromoEffect['type'][] = [
+  'BOGO',
+  'BOGO_ANY',
+  'BUNDLE',
+  'BUNDLE_ANY',
+  'FIXED_OFF_SKU',
+];
 
 function noRulesApplied(
   cartLines: readonly WorkingLineItem[],
@@ -1086,9 +1114,14 @@ function applyRules(
         discountAmount: toMoney(appliedTotal, currency),
         skuAllocations: allocationRecord,
       });
-    } else if (effect.type === 'BUNDLE') {
-      const parts = effect.items.map(({ sku, quantity }) => ({ lines: linesOfSku(scopedLines, sku), quantity }));
+    } else if (effect.type === 'BUNDLE' || effect.type === 'BUNDLE_ANY') {
+      const parts = (
+        effect.type === 'BUNDLE'
+          ? effect.items.map(({ sku, quantity }) => ({ lines: linesOfSku(scopedLines, sku), quantity }))
+          : [{ lines: paidLinesInScope(scopedLines, rule), quantity: effect.quantity }]
+      ).map(({ lines, quantity }) => ({ lines: sortDearestFirst(lines), quantity }));
       const completeSets = Math.min(
+        (effect.type === 'BUNDLE_ANY' ? effect.maxPerOrder : undefined) ?? Number.POSITIVE_INFINITY,
         ...parts.map(({ lines, quantity }) => Math.floor(countUnitsLeft(lines) / quantity)),
       );
       if (completeSets === 0) {
@@ -1098,17 +1131,17 @@ function applyRules(
         continue;
       }
 
-      const pickSets = (count: number) =>
-        parts.flatMap(({ lines, quantity }) => pickDearestUnits(lines, quantity * count));
+      const pickSets = (count: number, skip = 0) =>
+        parts.flatMap(({ lines, quantity }) => pickUnits(lines, quantity * count, quantity * skip));
       const listValueOf = (picks: ReturnType<typeof pickSets>) =>
         picks.reduce((sum, { line, units }) => sum.plus(line.originalSubtotal.mul(units).div(line.quantity)), ZERO);
       const bundlePrice = new Decimal(effect.price.amount);
-      // When one SKU has lines with different prices, each further set is worth the same or
-      // less, so this stops before a set that costs more than its items
+      // When units have different prices, each further set is worth the same or less, so this
+      // stops before a set that costs more than its items
       const bundleCount = parts.every(({ lines }) => lines.length === 1)
         ? completeSets
         : findLargest(completeSets, (count) =>
-            listValueOf(pickSets(count)).minus(listValueOf(pickSets(count - 1))).gt(bundlePrice),
+            listValueOf(pickSets(1, count - 1)).gt(bundlePrice),
           );
       const bundled = pickSets(bundleCount).map(({ line, units }) => ({
         line,
@@ -1159,7 +1192,7 @@ function applyRules(
       if (effect.type === 'BOGO_ANY' || effect.buySku === effect.getSku) {
         const lines =
           effect.type === 'BOGO_ANY'
-            ? bogoAnyLines(scopedLines, rule)
+            ? paidLinesInScope(scopedLines, rule)
             : scopedLines.filter((line) => line.sku === effect.buySku && line.remainingSubtotal.gt(ZERO));
         const uses = Math.min(
           Math.floor(countUnitsLeft(lines) / (effect.buyQuantity + effect.getQuantity)),
@@ -1339,7 +1372,8 @@ function offerSkus(rule: PromoRule, lines: readonly WorkingLineItem[]): string[]
     case 'BOGO':
       return [effect.buySku, effect.getSku];
     case 'BOGO_ANY':
-      return bogoAnyLines(lines, rule).map(({ sku }) => sku);
+    case 'BUNDLE_ANY':
+      return paidLinesInScope(lines, rule).map(({ sku }) => sku);
     case 'BUNDLE':
       return effect.items.map(({ sku }) => sku);
     default:

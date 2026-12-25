@@ -28,7 +28,7 @@ Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, [customer](#customer-conditions), currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
   3. `MUTUAL_EXCLUSION` — `exclusivityGroup` and `stackable: false` conflict enforcement, by priority or by [best deal](#choosing-between-conflicting-rules). Runs together with stage 4, one rule at a time, so a rule that gives no discount or gift never blocks a later one.
-  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BOGO`, `BOGO_ANY`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`, `FIXED_OFF_SHIPPING`, `PERCENT_OFF_SHIPPING`, `FREE_GIFT`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
+  4. `PRORATION_APPLY` — Exact penny proration and effect application (`PERCENT_OFF_ORDER`, `FIXED_OFF_ORDER`, `PERCENT_OFF_SKU`, `FIXED_OFF_SKU`, `BUNDLE`, `BUNDLE_ANY`, `BOGO`, `BOGO_ANY`, `TIERED_SPEND`, `TIERED_QUANTITY`, `FREE_SHIPPING`, `FIXED_OFF_SHIPPING`, `PERCENT_OFF_SHIPPING`, `FREE_GIFT`). Each cart unit can take part in only one BOGO or bundle, priced net of any earlier discounts.
   5. `ZERO_FLOOR_CLAMP` — Non-negative line/shipping floor enforcement and final audit summary.
 
 ### Cart lines
@@ -131,11 +131,31 @@ The engine looks nothing up, so the caller sends what it knows about the custome
 ```
 
 - The price applies to every complete set in the cart. Units left over keep their normal price.
-- One SKU with a quantity of 3 gives "3 for $25". Picking any three from a category is not supported.
+- One SKU with a quantity of 3 gives "3 for $25". For any three from a category, use [`BUNDLE_ANY`](#any-three-for-40).
 - The saving is spread over the bundled items by value, to the exact penny.
 - Each unit can be in only one bundle or BOGO. The rule that runs first gets the units.
 - Percentage discounts stack in either order: a $40.00 bundle with 10% off is $36.00. A bundle never raises a price.
 - A cart without a complete set is rejected with `NO_ELIGIBLE_ITEMS`.
+
+### Any three for $40
+`BUNDLE_ANY` sells any `quantity` of the items the rule targets for one price. This one is "any 3 shirts for $40, max 2 per order":
+
+```json
+{
+  "id": "SHIRTS-3-FOR-40",
+  "name": "Any 3 shirts for $40",
+  "priority": 10,
+  "stackable": true,
+  "appliesTo": { "categories": ["shirts"] },
+  "effect": { "type": "BUNDLE_ANY", "quantity": 3, "price": { "amount": "40.00", "currency": "USD" }, "maxPerOrder": 2 }
+}
+```
+
+- The dearest units go in first, by list price. Of shirts at $20, $18, $15, and $12, the first three sell for $40.00 and the last stays at $12.00.
+- It stops before a bundle that would cost more than its items, so the offer never raises a price. If that leaves no bundle, it is rejected with `ZERO_DISCOUNT`.
+- `maxPerOrder` caps the bundles in one cart. Omit it for no limit.
+- Without `appliesTo`, it covers the whole cart. Items listed at 0.00, such as gifts, do not count.
+- Everything else works as for `BUNDLE`: leftover units, spreading the saving, one offer per unit, stacking, and a cart with too few items.
 
 ### Buy any, get one free
 `BOGO` names one buy SKU and one get SKU. `BOGO_ANY` counts every item the rule targets together, so it covers a whole category. This one is "buy any 2 shoes, get 1 free, max 2 per order":
@@ -156,7 +176,7 @@ The engine looks nothing up, so the caller sends what it knows about the custome
 - `maxPerOrder` caps how many times the offer applies. With a `getQuantity` of 2 and a `maxPerOrder` of 1, two units are free. Omit it for no limit.
 - `discountPercent` makes it a partial discount, such as "50" for half off.
 - The shopper must have the free unit in the cart: three shoes for "buy 2, get 1". A smaller cart is rejected with `NO_ELIGIBLE_ITEMS`.
-- Each unit can be in only one bundle or BOGO. This rule uses the cheapest units as its bought ones too, which leaves the dearest for later offers.
+- Each unit can be in only one bundle or BOGO. `BOGO_ANY` uses the cheapest units as its bought ones too, which leaves the dearest for later offers.
 - Items listed at 0.00, such as gifts, do not count as bought units in either type. Without `appliesTo`, `BOGO_ANY` covers the whole cart.
 
 ### Tiered discounts

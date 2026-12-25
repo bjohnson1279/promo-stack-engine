@@ -110,6 +110,7 @@ function alwaysGives({ effect }: PromoRule, inner: PromoRule): boolean {
             : new Decimal(effect.percent).gt(0) && (!effect.maxDiscount || isPositive(effect.maxDiscount.amount))))
       );
     case 'BUNDLE':
+    case 'BUNDLE_ANY':
     case 'BOGO':
     case 'BOGO_ANY':
     case 'TIERED_SPEND':
