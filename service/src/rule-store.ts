@@ -35,11 +35,14 @@ export interface RuleHead {
   readonly updatedBy: string;
 }
 
-/** Never edited once written. */
+/** Its rule and limits are never edited once written. */
 export interface RuleVersion extends RuleDefinition {
   readonly version: number;
   readonly createdAt: string;
   readonly createdBy: string;
+  /** When it was last published. Missing if shoppers never got this version. */
+  readonly publishedAt?: string;
+  readonly publishedBy?: string;
 }
 
 export interface LiveRules {
@@ -50,6 +53,7 @@ export interface LiveRules {
 type TransactItems = NonNullable<TransactWriteCommandInput['TransactItems']>;
 
 const MAX_ATTEMPTS = 5;
+const VERSIONS_PER_PAGE = 50;
 
 function toHead(item: Record<string, unknown>): RuleHead {
   const { PK: _pk, SK: _sk, ...head } = item;
@@ -91,9 +95,32 @@ export class RuleStore {
       }),
     );
     if (item === undefined) {
-      throw new Error(`Version ${version} of rule "${ruleId}" is missing`);
+      throw new ServiceError('VERSION_NOT_FOUND', `Rule "${ruleId}" has no version ${version}`);
     }
     return toVersion(item);
+  }
+
+  /** The newest versions first, starting below `before`. A page can be short, so go by `nextBefore`. */
+  async listVersions(
+    storeId: string,
+    { ruleId, latestVersion }: RuleHead,
+    before = latestVersion + 1,
+  ): Promise<{ versions: RuleVersion[]; nextBefore?: number }> {
+    const { PK, SK } = keys.ruleVersion(storeId, ruleId, before);
+    const { Items: items = [] } = await this.db.send(
+      new QueryCommand({
+        TableName: this.tables.rules,
+        KeyConditionExpression: 'PK = :pk AND SK < :before',
+        ExpressionAttributeValues: { ':pk': PK, ':before': SK },
+        ConsistentRead: true,
+        ScanIndexForward: false,
+        Limit: VERSIONS_PER_PAGE,
+      }),
+    );
+    const versions = items.map(toVersion);
+    const oldest = versions.at(-1)?.version ?? 1;
+    // Versions count up from 1 and are never removed
+    return { versions, ...(oldest > 1 ? { nextBefore: oldest } : {}) };
   }
 
   async create({ storeId, actor }: Caller, definition: RuleDefinition): Promise<RuleHead> {
@@ -149,27 +176,49 @@ export class RuleStore {
     return next;
   }
 
-  /**
-   * Puts the latest version live, or a paused rule live again. The rule, its counters,
-   * and the marker that tells readers to reload change together or not at all.
-   */
-  async publish({ storeId, actor }: Caller, ruleId: string, revision: number): Promise<RuleHead> {
-    const head = await this.getHeadAt(storeId, ruleId, revision);
-    if (head.status === 'LIVE' && head.publishedVersion === head.latestVersion) {
-      throw new ServiceError('NOTHING_TO_PUBLISH', `The latest version of rule "${ruleId}" is already live`);
+  /** Puts the latest version live, or the given one, which can be older than the live one. */
+  async publish(caller: Caller, ruleId: string, revision: number, version?: number): Promise<RuleHead> {
+    const head = await this.getHeadAt(caller.storeId, ruleId, revision);
+    const chosen = version ?? head.latestVersion;
+    if (head.status === 'LIVE' && head.publishedVersion === chosen) {
+      throw new ServiceError('NOTHING_TO_PUBLISH', `Version ${chosen} of rule "${ruleId}" is already live`);
     }
-    const latest = await this.getVersion(storeId, ruleId, head.latestVersion);
-    // Checked again, because the engine may have changed since the draft was saved
-    validateDefinition(latest);
+    return this.putLive(caller, head, chosen, 'publish');
+  }
 
-    const { counted, update } = limitChange(head.counted ?? {}, latest.limits);
+  /** Puts a paused rule live again with the version it had, whatever was saved since. */
+  async resume(caller: Caller, ruleId: string, revision: number): Promise<RuleHead> {
+    const head = await this.getHeadAt(caller.storeId, ruleId, revision);
+    if (head.status !== 'PAUSED' || head.publishedVersion === undefined) {
+      throw new ServiceError('NOT_PAUSED', `Rule "${ruleId}" is not paused`);
+    }
+    return this.putLive(caller, head, head.publishedVersion, 'resume');
+  }
+
+  /**
+   * The rule, its counters, and the marker that tells readers to reload change together
+   * or not at all.
+   */
+  private async putLive(
+    { storeId, actor }: Caller,
+    head: RuleHead,
+    version: number,
+    action: 'publish' | 'resume',
+  ): Promise<RuleHead> {
+    const { ruleId, revision } = head;
+    const definition = await this.getVersion(storeId, ruleId, version);
+    // Checked again, because the engine may have changed since this version was saved
+    validateDefinition(definition);
+
+    const at = this.now().toISOString();
+    const { counted, update } = limitChange(head.counted ?? {}, definition.limits);
     const next: RuleHead = {
       ...head,
       status: 'LIVE',
       counted,
       revision: revision + 1,
-      publishedVersion: head.latestVersion,
-      updatedAt: this.now().toISOString(),
+      publishedVersion: version,
+      updatedAt: at,
       updatedBy: actor,
     };
     await this.write(
@@ -180,12 +229,24 @@ export class RuleStore {
             TableName: this.tables.rules,
             Item: {
               ...keys.liveRule(storeId, ruleId),
-              version: latest.version,
-              rule: latest.rule,
-              ...(latest.limits !== undefined ? { limits: latest.limits } : {}),
+              version,
+              rule: definition.rule,
+              ...(definition.limits !== undefined ? { limits: definition.limits } : {}),
             },
           },
         },
+        ...(action === 'publish'
+          ? [
+              {
+                Update: {
+                  TableName: this.tables.rules,
+                  Key: keys.ruleVersion(storeId, ruleId, version),
+                  UpdateExpression: 'SET publishedAt = :at, publishedBy = :actor',
+                  ExpressionAttributeValues: { ':at': at, ':actor': actor },
+                },
+              },
+            ]
+          : []),
         this.bumpLiveMarker(storeId),
         ...(update !== undefined
           ? [{ Update: { TableName: this.tables.usage, Key: keys.ruleTotal(storeId, ruleId), ...update } }]

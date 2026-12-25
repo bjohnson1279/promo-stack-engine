@@ -51,6 +51,12 @@ const BODY_LIMIT_BYTES = 256 * 1024;
 const MAX_HELD_LINES = 300;
 
 const RevisionSchema = z.number().int().positive();
+const PublishSchema = z.strictObject({
+  revision: RevisionSchema,
+  /** Defaults to the latest. Set it to go back to an older version. */
+  version: RevisionSchema.optional(),
+});
+const VersionsQuery = z.strictObject({ before: z.coerce.number().int().positive().max(9_999_999).optional() });
 const RuleParams = z.object({ ruleId: RuleIdSchema });
 const DefinitionSchema = z.strictObject({ rule: StoredRuleSchema, limits: LimitsSchema.optional() });
 
@@ -88,6 +94,8 @@ const HoldSchema = z.strictObject({
 });
 const PreviewSchema = z.strictObject({
   ...cartFields,
+  /** Defaults to the latest. Set it to preview going back to an older version. */
+  version: RevisionSchema.optional(),
   customer: CustomerDetailsSchema.optional(),
   /** Defaults to now. Set it to preview a rule that has not started yet. */
   asOf: PromoEvaluationInputSchema.shape.asOf.optional(),
@@ -188,11 +196,11 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         limitedRuleIds: definitions.filter(({ limits }) => limits !== undefined).map(({ rule }) => rule.id),
       });
 
-    /** For a rule that was just saved or published: what it would run into, or cause, among the live rules. */
-    const describeSaved = async (storeId: string, head: RuleHead) => {
+    /** Adds what the version just saved or put live would run into, or cause, among the live rules. */
+    const describeWithWarnings = async (storeId: string, head: RuleHead, changed: 'latest' | 'published') => {
       const [view, current] = await Promise.all([describeRule(storeId, head), live.get(storeId)]);
       const { ruleId } = head;
-      const findings = findProblems([...current.filter(({ rule }) => rule.id !== ruleId), view.latest]);
+      const findings = findProblems([...current.filter(({ rule }) => rule.id !== ruleId), view[changed] ?? view.latest]);
       return {
         ...view,
         warnings: findings.filter((finding) => finding.ruleId === ruleId || finding.relatedRuleIds.includes(ruleId)),
@@ -209,13 +217,23 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     v1.post('/v1/rules', { schema: { body: DefinitionSchema } }, async (request, reply) => {
       const { caller } = request;
       const head = await rules.create(caller, request.body);
-      return reply.code(201).send(await describeSaved(caller.storeId, head));
+      return reply.code(201).send(await describeWithWarnings(caller.storeId, head, 'latest'));
     });
 
     v1.get('/v1/rules/:ruleId', { schema: { params: RuleParams } }, async (request) => {
       const { storeId } = request.caller;
       return describeRule(storeId, await rules.getHead(storeId, request.params.ruleId));
     });
+
+    v1.get(
+      '/v1/rules/:ruleId/versions',
+      { schema: { params: RuleParams, querystring: VersionsQuery } },
+      async (request) => {
+        const { storeId } = request.caller;
+        const head = await rules.getHead(storeId, request.params.ruleId);
+        return rules.listVersions(storeId, head, request.query.before);
+      },
+    );
 
     v1.put(
       '/v1/rules/:ruleId/draft',
@@ -226,18 +244,30 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         if (definition.rule.id !== request.params.ruleId) {
           throw new ServiceError('INVALID_RULE', 'A rule cannot change its id. Create a new rule instead');
         }
-        return describeSaved(caller.storeId, await rules.saveDraft(caller, definition, revision));
+        return describeWithWarnings(caller.storeId, await rules.saveDraft(caller, definition, revision), 'latest');
       },
     );
 
     v1.post(
       '/v1/rules/:ruleId/publish',
+      { schema: { params: RuleParams, body: PublishSchema } },
+      async (request) => {
+        const { caller } = request;
+        const { revision, version } = request.body;
+        const head = await rules.publish(caller, request.params.ruleId, revision, version);
+        request.log.info({ ...caller, ruleId: head.ruleId, version: head.publishedVersion }, 'Rule published');
+        return describeWithWarnings(caller.storeId, head, 'published');
+      },
+    );
+
+    v1.post(
+      '/v1/rules/:ruleId/resume',
       { schema: { params: RuleParams, body: z.strictObject({ revision: RevisionSchema }) } },
       async (request) => {
         const { caller } = request;
-        const head = await rules.publish(caller, request.params.ruleId, request.body.revision);
-        request.log.info({ ...caller, ruleId: head.ruleId, version: head.publishedVersion }, 'Rule published');
-        return describeSaved(caller.storeId, head);
+        const head = await rules.resume(caller, request.params.ruleId, request.body.revision);
+        request.log.info({ ...caller, ruleId: head.ruleId, version: head.publishedVersion }, 'Rule resumed');
+        return describeWithWarnings(caller.storeId, head, 'published');
       },
     );
 
@@ -254,16 +284,16 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
       async (request) => {
         const { storeId } = request.caller;
         const { ruleId } = request.params;
-        const head = await rules.getHead(storeId, ruleId);
-        const [draft, current] = await Promise.all([
-          rules.getVersion(storeId, ruleId, head.latestVersion),
+        const { asOf = now().toISOString(), version, ...cart } = request.body;
+        const { latestVersion } = await rules.getHead(storeId, ruleId);
+        const [candidate, current] = await Promise.all([
+          rules.getVersion(storeId, ruleId, version ?? latestVersion),
           live.get(storeId),
         ]);
-        const { asOf = now().toISOString(), ...cart } = request.body;
         const toRules = (definitions: readonly RuleDefinition[]) => definitions.map(({ rule }) => rule);
         return diff({ ...cart, asOf }, toRules(current), [
           ...toRules(current).filter(({ id }) => id !== ruleId),
-          draft.rule,
+          candidate.rule,
         ]);
       },
     );
