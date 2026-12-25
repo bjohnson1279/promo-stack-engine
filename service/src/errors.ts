@@ -1,9 +1,11 @@
 export type ServiceErrorCode =
   | 'RULE_NOT_FOUND'
+  | 'VERSION_NOT_FOUND'
   | 'RULE_EXISTS'
   | 'REVISION_CONFLICT'
   | 'NOTHING_TO_PUBLISH'
   | 'NOT_LIVE'
+  | 'NOT_PAUSED'
   | 'INVALID_RULE'
   | 'CHECKOUT_NOT_FOUND'
   | 'PRICE_CHANGED'
@@ -17,10 +19,12 @@ export type ServiceErrorCode =
 
 const STATUS: Record<ServiceErrorCode, { status: number; title: string }> = {
   RULE_NOT_FOUND: { status: 404, title: 'Not Found' },
+  VERSION_NOT_FOUND: { status: 404, title: 'Not Found' },
   RULE_EXISTS: { status: 409, title: 'Conflict' },
   REVISION_CONFLICT: { status: 409, title: 'Conflict' },
   NOTHING_TO_PUBLISH: { status: 409, title: 'Conflict' },
   NOT_LIVE: { status: 409, title: 'Conflict' },
+  NOT_PAUSED: { status: 409, title: 'Conflict' },
   INVALID_RULE: { status: 422, title: 'Unprocessable Entity' },
   CHECKOUT_NOT_FOUND: { status: 404, title: 'Not Found' },
   PRICE_CHANGED: { status: 409, title: 'Conflict' },

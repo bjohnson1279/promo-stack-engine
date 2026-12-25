@@ -3,7 +3,7 @@ import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import type { PromoRule } from 'promo-stack-engine';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { RuleStore } from '../rule-store.js';
-import { cart, percentOff, startApp, tables, usd, type Harness } from './helpers.js';
+import { cart, NOW, percentOff, startApp, tables, usd, type Harness } from './helpers.js';
 
 let h: Harness;
 beforeEach(async () => {
@@ -164,6 +164,131 @@ describe('publish and pause', () => {
     const { body } = await h.get('rules');
     expect(body.rules.every(({ status }: { status: string }) => status === 'LIVE')).toBe(true);
     expect(await total()).toBe('99.00');
+  });
+});
+
+describe('resume and rollback', () => {
+  const edit = async (percent: string, extra: object = {}) => {
+    const { revision } = (await h.get('rules/TEN')).body;
+    return (await h.put('rules/TEN/draft', { rule: percentOff('TEN', percent), revision, ...extra })).body;
+  };
+  const code = ({ status, body }: { status: number; body: any }) => [status, body.errors?.[0].code];
+
+  it('resumes a paused rule as it was, and leaves a newer draft alone', async () => {
+    await h.live(percentOff('TEN', '10'));
+    await h.post('rules/TEN/pause');
+    const { revision } = await edit('90');
+    const { status, body } = await h.post('rules/TEN/resume', { revision });
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ status: 'LIVE', revision: revision + 1, publishedVersion: 1, latestVersion: 2 });
+    expect(await total()).toBe('90.00');
+    // The draft can still go live, on purpose
+    await h.post('rules/TEN/publish', { revision: body.revision });
+    expect(await total()).toBe('10.00');
+  });
+
+  it('resumes only a paused rule, at the revision that was reviewed', async () => {
+    await h.post('rules', { rule: percentOff('TEN', '10') });
+    expect(code(await h.post('rules/TEN/resume', { revision: 1 }))).toEqual([409, 'NOT_PAUSED']);
+    await h.post('rules/TEN/publish', { revision: 1 });
+    expect(code(await h.post('rules/TEN/resume', { revision: 2 }))).toEqual([409, 'NOT_PAUSED']);
+    await h.post('rules/TEN/pause');
+    expect(code(await h.post('rules/TEN/resume', { revision: 2 }))).toEqual([409, 'REVISION_CONFLICT']);
+    expect(await total()).toBe('100.00');
+  });
+
+  it('puts an older version back live, and keeps the newer one', async () => {
+    await h.live(percentOff('TEN', '10'));
+    const { revision } = await edit('90');
+    const published = await h.post('rules/TEN/publish', { revision });
+    expect(await total()).toBe('10.00');
+
+    const { body } = await h.post('rules/TEN/publish', { revision: published.body.revision, version: 1 });
+    expect(body).toMatchObject({ status: 'LIVE', publishedVersion: 1, latestVersion: 2 });
+    expect(await total()).toBe('90.00');
+    expect(code(await h.post('rules/TEN/publish', { revision: body.revision, version: 1 }))).toEqual([409, 'NOTHING_TO_PUBLISH']);
+  });
+
+  it('puts an older version of a paused rule live', async () => {
+    await h.live(percentOff('TEN', '10'));
+    await h.post('rules/TEN/publish', { revision: (await edit('90')).revision });
+    const { revision } = (await h.post('rules/TEN/pause')).body;
+    await h.post('rules/TEN/publish', { revision, version: 1 });
+    expect(await total()).toBe('90.00');
+  });
+
+  it('refuses a version that does not exist, and a stale revision', async () => {
+    const { revision } = await h.live(percentOff('TEN', '10'));
+    expect(code(await h.post('rules/TEN/publish', { revision, version: 2 }))).toEqual([404, 'VERSION_NOT_FOUND']);
+    expect(code(await h.post('rules/TEN/preview', cart({ version: 2 })))).toEqual([404, 'VERSION_NOT_FOUND']);
+    await edit('20');
+    expect(code(await h.post('rules/TEN/publish', { revision, version: 1 }))).toEqual([409, 'REVISION_CONFLICT']);
+    expect(await total()).toBe('90.00');
+  });
+
+  it('lets only one of a resume, a rollback, and an edit through', async () => {
+    await h.live(percentOff('TEN', '10'));
+    await h.post('rules/TEN/publish', { revision: (await edit('20')).revision });
+    const { revision } = (await h.post('rules/TEN/pause')).body;
+    const outcomes = await Promise.all([
+      h.post('rules/TEN/resume', { revision }),
+      h.post('rules/TEN/publish', { revision, version: 1 }),
+      h.put('rules/TEN/draft', { rule: percentOff('TEN', '30'), revision }),
+    ]);
+    expect(outcomes.map(({ status }) => status).sort()).toEqual([200, 409, 409]);
+  });
+
+  it('moves the counters to the limits of the version, and keeps what was used', async () => {
+    const left = async () => (await h.get('rules/TEN')).body.left.usesLeft;
+    await h.live(percentOff('TEN', '10'), { totalUses: 100 });
+    await h.post('rules/TEN/publish', { revision: (await edit('10', { limits: { totalUses: 500 } })).revision });
+    await h.take('TEN', { uses: 30 });
+    const paused = await h.post('rules/TEN/pause');
+    const resumed = await h.post('rules/TEN/resume', { revision: paused.body.revision });
+    expect(await left()).toBe(470);
+    await h.post('rules/TEN/publish', { revision: resumed.body.revision, version: 1 });
+    expect(await left()).toBe(70);
+  });
+
+  it('previews an older version', async () => {
+    await h.live(percentOff('TEN', '10'));
+    await h.post('rules/TEN/publish', { revision: (await edit('90')).revision });
+    const { body } = await h.post('rules/TEN/preview', cart({ version: 1 }));
+    expect([body.legacyResult, body.candidateResult].map(({ grandTotal }) => grandTotal.amount)).toEqual(['10.00', '90.00']);
+  });
+
+  it('warns about the version that went live, not about a newer draft', async () => {
+    await h.live(percentOff('OTHER', '5', { code: 'SAVE' }));
+    await h.live(percentOff('TEN', '10'));
+    await h.post('rules/TEN/pause');
+    const { revision } = await edit('10', { rule: percentOff('TEN', '10', { code: 'SAVE' }) });
+    const { body } = await h.post('rules/TEN/resume', { revision });
+    expect(body.warnings).toEqual([]);
+  });
+
+  it('lists the versions, newest first, with who published each and when', async () => {
+    await h.live(percentOff('TEN', '10'));
+    await edit('90');
+    const { body } = await h.get('rules/TEN/versions');
+    expect(body.versions).toEqual([
+      { version: 2, rule: percentOff('TEN', '90'), createdAt: NOW, createdBy: 'brenda' },
+      { version: 1, rule: percentOff('TEN', '10'), createdAt: NOW, createdBy: 'brenda', publishedAt: NOW, publishedBy: 'brenda' },
+    ]);
+    expect(body).not.toHaveProperty('nextBefore');
+    expect((await h.get('rules/NOPE/versions')).status).toBe(404);
+    expect((await h.get('rules/TEN/versions?before=x')).status).toBe(400);
+  });
+
+  it('pages through a long list of versions', async () => {
+    await h.post('rules', { rule: percentOff('TEN', '1') });
+    for (let revision = 1; revision <= 51; revision += 1) {
+      await h.put('rules/TEN/draft', { rule: percentOff('TEN', '1'), revision });
+    }
+    const first = (await h.get('rules/TEN/versions')).body;
+    expect([first.versions.length, first.versions[0].version, first.nextBefore]).toEqual([50, 52, 3]);
+    const second = (await h.get('rules/TEN/versions?before=3')).body;
+    expect(second.versions.map(({ version }: { version: number }) => version)).toEqual([2, 1]);
+    expect(second).not.toHaveProperty('nextBefore');
   });
 });
 

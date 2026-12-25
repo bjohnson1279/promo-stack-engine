@@ -25,10 +25,12 @@ The dev server treats every request as one fixed user who may do everything. It 
 | `GET /v1/rules` | Lists the rules |
 | `POST /v1/rules` | Creates a rule as a draft |
 | `GET /v1/rules/{id}` | Shows the latest and the published version, and what is left of the limits |
+| `GET /v1/rules/{id}/versions` | Lists every version, newest first, with who published it and when. Up to 50 at a time: for more, send `?before=` with the `nextBefore` of the answer |
 | `PUT /v1/rules/{id}/draft` | Saves a new version. A live rule keeps its published version |
-| `POST /v1/rules/{id}/preview` | Runs the engine's `diff()` on a cart: the live rules against the live rules with the latest version. Ignores limits |
-| `POST /v1/rules/{id}/publish` | Puts the latest version live, or a paused rule live again |
+| `POST /v1/rules/{id}/preview` | Runs the engine's `diff()` on a cart: the live rules against the live rules with the latest version, or with `version`. Ignores limits |
+| `POST /v1/rules/{id}/publish` | Puts the latest version live, or an older one if you send its `version` |
 | `POST /v1/rules/{id}/pause` | Takes a rule off |
+| `POST /v1/rules/{id}/resume` | Puts a paused rule live again as it was, without edits saved since |
 | `GET /v1/rule-findings` | [Checks](#rule-checks) all live rules against each other |
 | `POST /v1/quotes` | Prices a cart and counts nothing |
 | `PUT /v1/checkouts/{id}/hold` | Takes the uses and budget a cart needs, for 15 minutes |
@@ -47,7 +49,7 @@ In AWS, every call needs an access token from Cognito. API Gateway checks its si
 | Checkout backend | Client credentials, scope `promo/redeem` | Hold, confirm, and release |
 | Viewer | Sign-in, scope `promo/admin` | Read rules and what is left of their limits |
 | Editor | The same | Also create, edit, and preview rules |
-| Publisher | The same | Also publish and pause |
+| Publisher | The same | Also publish, pause, and resume |
 
 - An editor can write limits into a draft. They take effect only when a publisher publishes it.
 - The token's app client decides the store. A store in the request is never read.
@@ -73,13 +75,25 @@ In AWS, every call needs an access token from Cognito. API Gateway checks its si
 - `limits` and each limit in it are optional. Budgets are in whole cents, so this one is $25,000.00.
 - A rule with a budget does not apply to a cart in a currency that has none.
 - A budget is charged for the discount and the stated `value` of a gift. A gift rule with a budget must set `value`.
-- `PUT` and `publish` take the `revision` you last read, and answer 409 if the rule has changed since. `pause` does not, so stopping an offer never fails over someone else's edit.
-- Publishing a changed limit adds the difference to what is left. Pausing and publishing again does not refill it.
+- `PUT`, `publish`, and `resume` take the `revision` you last read, and answer 409 if the rule has changed since. `pause` does not, so stopping an offer never fails over someone else's edit.
+- Publishing a changed limit adds the difference to what is left. Pausing and resuming does not refill it, and neither does going back to an older version.
 - A limit that is removed and later added goes on from its old count. It does not start full again.
+
+### Undoing a change
+
+To go back to an older version, find it with `GET /v1/rules/{id}/versions`, preview it, then publish it:
+
+```json
+{ "revision": 7, "version": 3 }
+```
+
+- Its limits come back with it. What was used still counts.
+- The newer version is not deleted. It stays the latest, so publishing without a `version` would put it live again. To build on the older version instead, save it as a new draft.
+- To take an offer off right away, pause it first. An older version of a paused rule can be published too.
 
 ### Rule checks
 
-The engine's [rule set check](../README.md#checking-a-rule-set) runs on every create, edit, and publish.
+The engine's [rule set check](../README.md#checking-a-rule-set) runs on every create, edit, publish, and resume.
 
 - A rule whose `startsAt` is not before its `endsAt` is refused with 422 `INVALID_RULE`.
 - The other findings are in `warnings` in the answer, and the change goes through. They compare the rule with the live rules, and list only what involves this rule.
