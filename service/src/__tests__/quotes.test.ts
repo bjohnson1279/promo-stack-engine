@@ -23,6 +23,19 @@ describe('quotes', () => {
     expect(body).not.toHaveProperty('auditTrail');
   });
 
+  it('prices a cart by best deal, however many live offers overlap', async () => {
+    await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        h.live({
+          id: `B${i}`, name: 'Buy one, get one', priority: i, stackable: true,
+          effect: { type: 'BOGO_ANY', buyQuantity: 1, getQuantity: 1, maxPerOrder: 1 },
+        } as { id: string }),
+      ),
+    );
+    const items = [{ sku: 'A', quantity: 4, unitPrice: usd('20.00') }];
+    expect((await quote({ selection: 'BEST_DEAL', items })).grandTotal).toEqual(usd('40.00'));
+  });
+
   it('works for a store without rules', async () => {
     expect((await quote()).grandTotal).toEqual(usd('100.00'));
   });

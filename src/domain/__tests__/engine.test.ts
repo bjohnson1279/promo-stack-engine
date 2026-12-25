@@ -49,6 +49,20 @@ describe('prorateLargestRemainder', () => {
     expect(total.toFixed(2)).toBe('10.00');
   });
 
+  it('breaks a tie by SKU when the tied shares differ in size', () => {
+    // A third of each weight in cents: 33.33, 3.33, and 63.33, so all three tie for the last penny
+    const result = prorateLargestRemainder(new Decimal('1.00'), [
+      { sku: 'SKU-B', weight: new Decimal('0.10') },
+      { sku: 'SKU-A', weight: new Decimal('1.00') },
+      { sku: 'SKU-C', weight: new Decimal('1.90') },
+    ]);
+    expect([...result].map(([sku, amount]) => [sku, amount.toFixed(2)])).toEqual([
+      ['SKU-B', '0.03'],
+      ['SKU-A', '0.34'],
+      ['SKU-C', '0.63'],
+    ]);
+  });
+
   it('guarantees exact penny sum on unequal weights', () => {
     const result = prorateLargestRemainder(new Decimal('7.00'), [
       { sku: 'SKU-1', weight: new Decimal('19.99') },
@@ -1804,12 +1818,45 @@ describe('best-deal selection', () => {
     expect(id('BEST_DEAL')).not.toBe(id());
   });
 
-  it('refuses to compare an unbounded number of combinations', () => {
-    const rules = Array.from({ length: 18 }, (_, i) =>
-      percentOff(`R${i}`, i, '5', { exclusivityGroup: `G${i % 9}` }),
-    ); // 2^9 combinations
-    expect(() => bestDeal(rules)).toThrow(DomainValidationError);
-    expect(() => calculate(makeBaseInput({ rules }))).not.toThrow();
+  describe('with too many combinations to compare them all', () => {
+    const limited = ({ auditTrail }: ReturnType<typeof calculate>) =>
+      auditTrail.some(({ action }) => action === 'LIMIT');
+    // One of the two rules in each of 11 groups makes 2^11 combinations
+    const groups = Array.from({ length: 22 }, (_, i) =>
+      percentOff(`R${String(i).padStart(2, '0')}`, i, i < 11 ? '5' : '10', { exclusivityGroup: `G${i % 11}` }),
+    );
+
+    it('still finds the best rule of each group', () => {
+      const result = bestDeal(groups);
+      expect(limited(result)).toBe(true);
+      expect(result.appliedRuleIds).toEqual(groups.slice(11).map(({ id }) => id));
+    });
+
+    it('gives up several weak offers for one that needs all their units', () => {
+      const items: CartItem[] = Array.from({ length: 11 }, (_, i) => ({
+        sku: `S${i}`, quantity: 1, unitPrice: usd('10.00'),
+      }));
+      const weak = Array.from({ length: 11 }, (_, i): PromoRule => ({
+        id: `WEAK-${i}`, name: 'weak', priority: 1, stackable: true,
+        effect: { type: 'BUNDLE', items: [{ sku: `S${i}`, quantity: 1 }], price: usd('9.00') },
+      }));
+      const strong: PromoRule = {
+        id: 'STRONG', name: 'strong', priority: 2, stackable: true,
+        effect: { type: 'BUNDLE', items: items.map(({ sku }) => ({ sku, quantity: 1 })), price: usd('50.00') },
+      };
+      const result = bestDeal([...weak, strong], { items });
+      expect(limited(result)).toBe(true);
+      expect(result.appliedRuleIds).toEqual(['STRONG']);
+      expect(result.totalItemDiscount.amount).toBe('60.00');
+    });
+
+    it('gives the same answer whatever the order of the input', () => {
+      expect(bestDeal([...groups].reverse())).toEqual(bestDeal(groups));
+    });
+
+    it('does not report a limit when it compared everything', () => {
+      expect(limited(bestDeal(groups.slice(0, 5)))).toBe(false);
+    });
   });
 
   it('matches a brute-force search over every subset of rules', () => {
