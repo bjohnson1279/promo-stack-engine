@@ -27,8 +27,8 @@ import {
 
 const ZERO = new Decimal(0);
 const HUNDRED = new Decimal(100);
-/** Keeps one evaluation's work bounded. */
-const MAX_BEST_DEAL_COMBINATIONS = 256;
+/** BEST_DEAL compares every rule combination up to this many, whatever the size of the cart. */
+const ALWAYS_COMPARED_COMBINATIONS = 256;
 
 function compareAscii(a: string, b: string): number {
   if (a < b) return -1;
@@ -182,6 +182,7 @@ interface WorkingLineItem {
   readonly tags?: readonly string[];
   readonly quantity: number;
   readonly originalSubtotal: Decimal;
+  readonly listPrice: Decimal;
   remainingSubtotal: Decimal;
   totalDiscount: Decimal;
   /** Units not yet used by a BOGO or bundle rule. */
@@ -237,9 +238,8 @@ function pickCheapestUnits(
   getUnits: number,
   buyUnits: number,
 ): { line: WorkingLineItem; getUnits: number; buyUnits: number }[] {
-  const listPrice = (line: WorkingLineItem) => line.originalSubtotal.div(line.quantity);
   const cheapestFirst = [...lines].sort(
-    (a, b) => listPrice(a).cmp(listPrice(b)) || compareAscii(a.sku, b.sku),
+    (a, b) => a.listPrice.cmp(b.listPrice) || compareAscii(a.sku, b.sku),
   );
   let getLeft = getUnits;
   let buyLeft = buyUnits;
@@ -550,6 +550,7 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
       ...(item.tags !== undefined ? { tags: item.tags } : {}),
       quantity: item.quantity,
       originalSubtotal,
+      listPrice: originalSubtotal.div(item.quantity),
       remainingSubtotal: originalSubtotal,
       totalDiscount: ZERO,
       offerUnitsLeft: item.quantity,
@@ -619,14 +620,52 @@ export function getRuleCurrencyMismatch(rule: PromoRule, cartCurrency: CurrencyC
   }
 }
 
+/** Where an evaluation stands after some of its rules. */
 interface AppliedRules {
   readonly workingLines: readonly WorkingLineItem[];
-  readonly appliedRuleIds: string[];
+  readonly appliedRuleIds: readonly string[];
   readonly remainingShipping: Decimal;
-  readonly ruleDiscounts: RuleDiscount[];
-  readonly earnedGifts: EarnedGift[];
-  readonly rejectedPromos: RejectedPromo[];
-  readonly auditTrail: AuditEntry[];
+  /** Money off items and shipping so far. */
+  readonly totalDiscount: Decimal;
+  readonly ruleDiscounts: readonly RuleDiscount[];
+  readonly earnedGifts: readonly EarnedGift[];
+  readonly rejectedPromos: readonly RejectedPromo[];
+  readonly auditTrail: readonly AuditEntry[];
+  /** The rule that claimed each exclusivity group. */
+  readonly claimedGroups: ReadonlyMap<string, string>;
+  readonly lockedByNonStackableId: string | null;
+  readonly tracking: Tracking;
+}
+
+/** Details that a trial run can leave out, because nobody reads them. They change no discount. */
+interface Tracking {
+  /** The share of each SKU, for the audit trail. */
+  readonly allocations: boolean;
+  /** The value of the units not yet in an offer. Only the effects in UNIT_VALUE_EFFECTS read it. */
+  readonly unitValues: boolean;
+}
+
+/** These price single units, and keep the unit values up to date themselves. */
+const UNIT_VALUE_EFFECTS: readonly PromoEffect['type'][] = ['BOGO', 'BOGO_ANY', 'BUNDLE', 'FIXED_OFF_SKU'];
+
+function noRulesApplied(
+  cartLines: readonly WorkingLineItem[],
+  shippingCost: Decimal,
+  tracking: Tracking = { allocations: true, unitValues: true },
+): AppliedRules {
+  return {
+    tracking,
+    workingLines: cartLines,
+    appliedRuleIds: [],
+    remainingShipping: shippingCost,
+    totalDiscount: ZERO,
+    ruleDiscounts: [],
+    earnedGifts: [],
+    rejectedPromos: [],
+    auditTrail: [],
+    claimedGroups: new Map(),
+    lockedByNonStackableId: null,
+  };
 }
 
 /** The rule combination that BEST_DEAL selection chose over the priority outcome. */
@@ -645,22 +684,23 @@ interface BestDealPlan {
  * A rule claims its exclusivity only in markApplied, so a rule that produces
  * no discount or gift never blocks a later one.
  *
- * Works on copies of `cartLines`, so BEST_DEAL can try several combinations.
+ * Goes on from `start` without changing it, so BEST_DEAL can try several combinations.
  */
 function applyRules(
   rules: readonly PromoRule[],
-  cartLines: readonly WorkingLineItem[],
-  shippingCost: Decimal,
+  start: AppliedRules,
   currency: CurrencyCode,
   plan?: BestDealPlan,
 ): AppliedRules {
-  const workingLines = cartLines.map((line) => ({ ...line, appliedRuleIds: [...line.appliedRuleIds] }));
-  const rejectedPromos: RejectedPromo[] = [];
-  const auditTrail: AuditEntry[] = [];
-  const appliedRuleIds: string[] = [];
-  const ruleDiscounts: RuleDiscount[] = [];
-  const earnedGifts: EarnedGift[] = [];
-  let remainingShipping = shippingCost;
+  const workingLines = start.workingLines.map((line) => ({ ...line, appliedRuleIds: [...line.appliedRuleIds] }));
+  const rejectedPromos = [...start.rejectedPromos];
+  const auditTrail = [...start.auditTrail];
+  const appliedRuleIds = [...start.appliedRuleIds];
+  const ruleDiscounts = [...start.ruleDiscounts];
+  const earnedGifts = [...start.earnedGifts];
+  const claimedGroups = new Map(start.claimedGroups);
+  const { tracking } = start;
+  let { remainingShipping, totalDiscount, lockedByNonStackableId } = start;
 
   const applySkuAllocations = (
     rule: PromoRule,
@@ -676,7 +716,7 @@ function applyRules(
       }
       const clampedAlloc = Decimal.min(rawAlloc, line.remainingSubtotal);
       if (clampedAlloc.gt(ZERO)) {
-        if (!['BOGO', 'BOGO_ANY', 'BUNDLE', 'FIXED_OFF_SKU'].includes(rule.effect.type)) {
+        if (tracking.unitValues && !UNIT_VALUE_EFFECTS.includes(rule.effect.type)) {
           // Those update the unit values themselves. Any other discount lowers every
           // unit's value by the same proportion
           line.offerUnitsLeftValue = line.offerUnitsLeftValue
@@ -687,18 +727,18 @@ function applyRules(
         line.totalDiscount = line.totalDiscount.plus(clampedAlloc);
         line.appliedRuleIds.push(rule.id);
         appliedTotal = appliedTotal.plus(clampedAlloc);
-        allocationRecord[line.sku] = toMoney(clampedAlloc, currency);
+        if (tracking.allocations) {
+          allocationRecord[line.sku] = toMoney(clampedAlloc, currency);
+        }
       }
     }
 
     return { appliedTotal, allocationRecord };
   };
 
-  const claimedGroups = new Map<string, string>();
-  let lockedByNonStackableId: string | null = null;
-
   const markApplied = (rule: PromoRule, discount: Decimal): void => {
     appliedRuleIds.push(rule.id);
+    totalDiscount = totalDiscount.plus(discount);
     ruleDiscounts.push({
       ruleId: rule.id,
       discount: toMoney(discount, currency),
@@ -1265,10 +1305,14 @@ function applyRules(
     workingLines,
     appliedRuleIds,
     remainingShipping,
+    totalDiscount,
     ruleDiscounts,
     earnedGifts,
     rejectedPromos,
     auditTrail,
+    claimedGroups,
+    lockedByNonStackableId,
+    tracking,
   };
 }
 
@@ -1309,47 +1353,54 @@ function giftValue({ effect }: PromoRule): Decimal {
 }
 
 /**
+ * How many rule combinations BEST_DEAL may try when more than ALWAYS_COMPARED_COMBINATIONS
+ * compete. Each costs more in a cart with more lines, so this keeps the time bounded.
+ */
+function maxCombinationTries(lineCount: number): number {
+  return Math.min(1024, Math.max(64, Math.floor(10_000 / Math.max(1, lineCount))));
+}
+
+/** At most one of these applies. Null stands for none of them. */
+type Slot = readonly (PromoRule | null)[];
+
+/**
  * Finds the rule combination with the largest saving: the discount on items and
- * shipping, plus the stated value of gifts. Every combination is applied in priority order. Returns undefined
- * when nothing beats the priority outcome, so ties keep that outcome.
+ * shipping, plus the stated value of gifts. Every combination is applied in priority order.
+ *
+ * It compares every combination if there are few enough. With more, it improves the
+ * likeliest ones step by step, so it can miss the very best. `isExhaustive` tells which.
+ *
+ * There is no plan when nothing beats the priority outcome, so ties keep that outcome.
  */
 function findBestDeal(
   rules: readonly PromoRule[],
   cartLines: readonly WorkingLineItem[],
   shippingCost: Decimal,
   currency: CurrencyCode,
-): BestDealPlan | undefined {
-  const tryRules = (candidates: readonly PromoRule[]) => {
-    const { workingLines, appliedRuleIds, remainingShipping, earnedGifts } = applyRules(
-      candidates,
-      cartLines,
-      shippingCost,
-      currency,
-    );
-    const discount = workingLines.reduce(
-      (sum, line) => sum.plus(line.totalDiscount),
-      shippingCost.minus(remainingShipping),
-    );
-    const saving = candidates
-      .filter((rule) => appliedRuleIds.includes(rule.id))
-      .reduce((sum, rule) => sum.plus(giftValue(rule)), discount);
-    return { appliedRuleIds, earnedGifts, saving };
-  };
+): { plan?: BestDealPlan; isExhaustive: boolean } {
+  const untouched = noRulesApplied(cartLines, shippingCost, {
+    allocations: false,
+    unitValues: rules.some(({ effect }) => UNIT_VALUE_EFFECTS.includes(effect.type)),
+  });
+  const toOutcome = (applied: AppliedRules) => ({
+    ...applied,
+    saving: rules
+      .filter((rule) => applied.appliedRuleIds.includes(rule.id))
+      .reduce((sum, rule) => sum.plus(giftValue(rule)), applied.totalDiscount),
+  });
 
   // A rule that gives nothing on the untouched cart never will, so it is no choice to make.
   // A gift without a value is one, because it can still block a rule that saves money.
-  const useful = rules.filter((rule) => {
-    const { saving, earnedGifts } = tryRules([rule]);
-    return saving.gt(ZERO) || earnedGifts.length > 0;
-  });
+  const alone = new Map(rules.map((rule) => [rule, toOutcome(applyRules([rule], untouched, currency))]));
+  const useful = rules.filter((rule) => alone.get(rule)!.appliedRuleIds.length > 0);
   if (!useful.some((a, i) => useful.slice(i + 1).some((b) => competes(a, b, cartLines)))) {
-    return undefined;
+    return { isExhaustive: true };
   }
 
   // Each slot contributes at most one rule to a combination. Skipping a slot can only
   // help when it frees units for another BOGO or bundle, so only those slots offer null.
   const stackable = useful.filter((rule) => rule.stackable);
-  const slots: (PromoRule | null)[][] = [];
+  const slots: Slot[] = [];
   const seenGroups = new Set<string>();
   for (const rule of stackable) {
     const group = rule.exclusivityGroup;
@@ -1366,44 +1417,135 @@ function findBestDeal(
     slots.push(sharesUnits ? [...members, null] : members);
   }
 
-  const nonStackable = useful.filter((rule) => !rule.stackable);
-  const combinationCount = slots.reduce((count, slot) => count * slot.length, 1) + nonStackable.length;
-  if (combinationCount > MAX_BEST_DEAL_COMBINATIONS) {
-    throw new DomainValidationError(
-      `BEST_DEAL selection would need to compare more than ${MAX_BEST_DEAL_COMBINATIONS} rule combinations; reduce the number of competing rules`,
-    );
-  }
-
-  let combinations: PromoRule[][] = [[]];
-  for (const slot of slots) {
-    combinations = combinations.flatMap((chosen) =>
-      slot.map((rule) => (rule === null ? chosen : [...chosen, rule])),
-    );
-  }
-  combinations.push(...nonStackable.map((rule) => [rule]));
-
-  const prioritySaving = tryRules(rules).saving;
-  let best: { chosen: PromoRule[]; appliedRuleIds: string[]; saving: Decimal } | undefined;
-  for (const chosen of combinations) {
-    const outcome = tryRules(useful.filter((rule) => chosen.includes(rule)));
-    if (outcome.saving.gt(best?.saving ?? prioritySaving)) {
-      best = { chosen, ...outcome };
+  const priority = toOutcome(applyRules(rules, untouched, currency));
+  let best: { chosen: readonly PromoRule[]; appliedRuleIds: readonly string[]; saving: Decimal } | undefined;
+  const consider = (chosen: readonly PromoRule[], { appliedRuleIds, saving }: ReturnType<typeof toOutcome>) => {
+    if (saving.gt(best?.saving ?? priority.saving)) {
+      best = { chosen, appliedRuleIds, saving };
     }
+  };
+
+  // Combinations that start with the same rules share the work for those rules
+  const prefixes = new Map<string, AppliedRules>([['', untouched]]);
+  const applyShared = (chosen: readonly PromoRule[]): AppliedRules => {
+    let applied = untouched;
+    let key = '';
+    chosen.forEach((rule, i) => {
+      key += `${useful.indexOf(rule)},`;
+      const known = prefixes.get(key);
+      applied = known ?? applyRules([rule], applied, currency);
+      if (known === undefined && i < chosen.length - 1) {
+        prefixes.set(key, applied);
+      }
+    });
+    return applied;
+  };
+  const tryChoice = (choice: Slot): Decimal => {
+    const chosen = useful.filter((rule) => choice.includes(rule));
+    const outcome = toOutcome(applyShared(chosen));
+    consider(chosen, outcome);
+    return outcome.saving;
+  };
+
+  const maxTries = maxCombinationTries(cartLines.length);
+  const isExhaustive =
+    slots.reduce((count, slot) => count * slot.length, 1) <= Math.max(ALWAYS_COMPARED_COMBINATIONS, maxTries);
+  if (isExhaustive) {
+    let choices: Slot[] = [[]];
+    for (const slot of slots) {
+      choices = choices.flatMap((choice) => slot.map((rule) => [...choice, rule]));
+    }
+    choices.forEach(tryChoice);
+  } else {
+    // The rules that save the most alone come first, both within a slot and between slots
+    const savingAlone = (rule: PromoRule | null) => (rule === null ? ZERO : alone.get(rule)!.saving);
+    const ranked = slots
+      .map((slot): Slot => [...slot].sort((a, b) => savingAlone(b).cmp(savingAlone(a))))
+      .sort((a, b) => savingAlone(b[0]!).cmp(savingAlone(a[0]!)));
+    // Slots that can stay empty do so at first, which leaves the units to the rule under test
+    const emptiest = ranked.map((slot) => (slot.includes(null) ? null : slot[0]!));
+    const seeds = ranked
+      .flatMap((slot, i) => (slot.includes(null) ? slot.map((rule) => ({ rule, i })) : []))
+      .filter(({ rule }) => rule !== null)
+      .sort((a, b) => savingAlone(b.rule).cmp(savingAlone(a.rule)));
+    const startWith = (...chosen: typeof seeds): Slot =>
+      emptiest.map((other, i) => chosen.find((seed) => seed.i === i)?.rule ?? other);
+    const starts = function* (): Generator<Slot> {
+      yield ranked.map(
+        (slot, i) => slot.find((rule) => rule !== null && priority.appliedRuleIds.includes(rule.id)) ?? emptiest[i]!,
+      );
+      yield* seeds.map((seed) => startWith(seed));
+      // Two offers can be worth more together than any one that they keep out
+      for (const [i, second] of seeds.entries()) {
+        yield* seeds.slice(0, i).filter((first) => first.i !== second.i).map((first) => startWith(first, second));
+      }
+    };
+    improveChoices(ranked, starts(), tryChoice, maxTries);
+  }
+  for (const rule of useful.filter(({ stackable: stacks }) => !stacks)) {
+    consider([rule], alone.get(rule)!);
   }
   if (best === undefined) {
-    return undefined;
+    return { isExhaustive };
   }
 
   const { chosen, appliedRuleIds, saving } = best;
   return {
-    // Rules that give nothing stay in, so they are rejected for their own reason
-    allowedRuleIds: new Set(
-      rules.filter((rule) => chosen.includes(rule) || !useful.includes(rule)).map((rule) => rule.id),
-    ),
-    appliedRuleIds,
-    saving,
-    prioritySaving,
+    isExhaustive,
+    plan: {
+      // Rules that give nothing stay in, so they are rejected for their own reason
+      allowedRuleIds: new Set(
+        rules.filter((rule) => chosen.includes(rule) || !useful.includes(rule)).map((rule) => rule.id),
+      ),
+      appliedRuleIds,
+      saving,
+      prioritySaving: priority.saving,
+    },
   };
+}
+
+/**
+ * Changes one slot at a time for as long as that saves more, from each starting choice in
+ * turn. It tries at most `maxTries` choices, always in the same order.
+ */
+function improveChoices(
+  slots: readonly Slot[],
+  starts: Iterable<Slot>,
+  tryChoice: (choice: Slot) => Decimal,
+  maxTries: number,
+): void {
+  const tried = new Map<string, Decimal>();
+  /** Undefined means that there are no tries left. */
+  const getSaving = (choice: Slot): Decimal | undefined => {
+    const key = choice.map((rule, i) => slots[i]!.indexOf(rule)).join();
+    let saving = tried.get(key);
+    if (saving === undefined && tried.size < maxTries) {
+      saving = tryChoice(choice);
+      tried.set(key, saving);
+    }
+    return saving;
+  };
+
+  for (const start of starts) {
+    let current = start;
+    let saving = getSaving(current);
+    let unchanged = 0;
+    for (let i = 0; unchanged < slots.length; i = (i + 1) % slots.length) {
+      const before = current;
+      for (const rule of slots[i]!) {
+        const next = before.map((other, j) => (j === i ? rule : other));
+        const nextSaving = getSaving(next);
+        if (saving === undefined || nextSaving === undefined) {
+          return;
+        }
+        if (nextSaving.gt(saving)) {
+          current = next;
+          saving = nextSaving;
+        }
+      }
+      unchanged = current === before ? unchanged + 1 : 0;
+    }
+  }
 }
 
 /**
@@ -1543,10 +1685,17 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
         : 'No eligible rules to sort',
   });
 
-  const plan =
+  const { plan, isExhaustive } =
     input.selection === 'BEST_DEAL'
       ? findBestDeal(sortedEligible, cartLines, shippingCost, input.currency)
-      : undefined;
+      : { plan: undefined, isExhaustive: true };
+  if (!isExhaustive) {
+    auditTrail.push({
+      stage: 'MUTUAL_EXCLUSION',
+      action: 'LIMIT',
+      detail: 'Too many rule combinations compete for this cart, so only the likeliest were compared',
+    });
+  }
   if (plan !== undefined) {
     const giftNote = sortedEligible.some((rule) => giftValue(rule).gt(ZERO))
       ? ', counting gifts at their stated value'
@@ -1558,7 +1707,7 @@ export function calculate(input: PromoEvaluationInput): PromoEvaluationResult {
     });
   }
 
-  const applied = applyRules(sortedEligible, cartLines, shippingCost, input.currency, plan);
+  const applied = applyRules(sortedEligible, noRulesApplied(cartLines, shippingCost), input.currency, plan);
   const { workingLines, appliedRuleIds, remainingShipping, ruleDiscounts, earnedGifts } = applied;
   rejectedPromos.push(...applied.rejectedPromos);
   auditTrail.push(...applied.auditTrail);

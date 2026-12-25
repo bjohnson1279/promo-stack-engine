@@ -289,7 +289,11 @@ The optional `selection` input decides which rules win when they cannot all appl
 
 With `BEST_DEAL`, the chosen rules still apply in priority order, and a tie keeps the `PRIORITY` outcome. When the choice differs from priority order, the audit trail has a `SELECT` entry with both savings. Losing rules are rejected with `EXCLUSIVITY_CONFLICT` and the `conflictingRuleId` that beat them.
 
-An evaluation that would need to compare more than 256 combinations is a validation error (422). Combinations multiply across groups, so five groups of three competing rules make 243. Rules that give this cart no discount or gift are not counted.
+Combinations multiply across groups: five groups of three competing rules make 243. Rules that give this cart no discount or gift are not counted. `BEST_DEAL` compares every combination up to 256, and up to 1,000 for carts of 10 lines or fewer. Beyond that, it tries only the likeliest ones and improves them step by step:
+
+- The shopper always gets a price, and never a worse one than with `PRIORITY`. It can miss the very best deal.
+- The same input always gives the same answer.
+- The audit trail has a `LIMIT` entry, so you can tell when this happens. Use fewer overlapping offers, or put them in one `exclusivityGroup`, to avoid it.
 
 ### Fastify REST API (`src/api/`)
 - `GET /health` — Service health probe.

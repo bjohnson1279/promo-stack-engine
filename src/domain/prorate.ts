@@ -39,58 +39,32 @@ export function prorateLargestRemainder(
     return allocations;
   }
 
-  const totalWeight = targets.reduce(
-    (sum, item) => sum.plus(item.weight.gt(0) ? item.weight : 0),
-    new Decimal(0),
-  );
-
-  if (totalWeight.lte(0)) {
+  // Whole numbers keep the shares exact. A rounded division could make equal remainders look different
+  const weights = targets.map(({ weight }) => (weight.gt(0) ? weight : new Decimal(0)));
+  const scale = new Decimal(10).pow(Math.max(...weights.map((weight) => weight.decimalPlaces())));
+  const units = weights.map((weight) => BigInt(weight.mul(scale).toFixed(0)));
+  const totalUnits = units.reduce((sum, unit) => sum + unit, 0n);
+  if (totalUnits === 0n) {
     return allocations;
   }
 
-  interface QuotaEntry {
-    readonly sku: string;
-    floorCents: Decimal;
-    readonly remainder: Decimal;
-  }
-
-  const entries: QuotaEntry[] = targets.map((target) => {
-    const effectiveWeight = target.weight.gt(0) ? target.weight : new Decimal(0);
-    const exactCents = totalCents.mul(effectiveWeight).div(totalWeight);
-    const floorCents = exactCents.floor();
-    const remainder = exactCents.minus(floorCents);
-    return {
-      sku: target.sku,
-      floorCents,
-      remainder,
-    };
+  const total = BigInt(totalCents.toFixed(0));
+  const entries = targets.map(({ sku }, i) => {
+    const product = total * units[i]!;
+    return { sku, cents: product / totalUnits, remainder: product % totalUnits };
   });
+  const remainingCents = Number(total - entries.reduce((sum, { cents }) => sum + cents, 0n));
 
-  const allocatedFloorCents = entries.reduce(
-    (sum, entry) => sum.plus(entry.floorCents),
-    new Decimal(0),
+  // Largest remainder first, then SKU ascending. There are always fewer pennies left than entries
+  const byRemainder = [...entries].sort((a, b) =>
+    a.remainder === b.remainder ? compareAscii(a.sku, b.sku) : a.remainder > b.remainder ? -1 : 1,
   );
-  let remainingCents = totalCents.minus(allocatedFloorCents).toNumber();
-
-  // Sort by largest remainder descending, then deterministic SKU ascending tie-breaker
-  const sortedForRemainder = [...entries].sort((a, b) => {
-    const remCmp = b.remainder.comparedTo(a.remainder);
-    if (remCmp !== 0) {
-      return remCmp;
-    }
-    return compareAscii(a.sku, b.sku);
-  });
-
-  for (let i = 0; i < sortedForRemainder.length && remainingCents > 0; i += 1) {
-    const entry = sortedForRemainder[i];
-    if (entry !== undefined) {
-      entry.floorCents = entry.floorCents.plus(1);
-      remainingCents -= 1;
-    }
+  for (const entry of byRemainder.slice(0, remainingCents)) {
+    entry.cents += 1n;
   }
 
-  for (const entry of entries) {
-    allocations.set(entry.sku, entry.floorCents.div(100));
+  for (const { sku, cents } of entries) {
+    allocations.set(sku, new Decimal(cents.toString()).div(100));
   }
 
   return allocations;
