@@ -534,7 +534,11 @@ function validateAndNormalizeInput(input: PromoEvaluationInput): {
     const normalizedItem: CartItem = {
       sku: item.sku,
       quantity: item.quantity,
-      unitPrice: toMoney(unitPrice, input.currency),
+      // In full, because prices may have fractions of a cent and the line total depends on them
+      unitPrice: {
+        amount: unitPrice.toFixed(Math.max(2, unitPrice.decimalPlaces())),
+        currency: input.currency,
+      },
       ...(item.category !== undefined ? { category: item.category } : {}),
       ...(item.tags !== undefined ? { tags: [...item.tags].sort(compareAscii) } : {}),
     };
@@ -1050,7 +1054,13 @@ function applyRules(
     } else if (effect.type === 'BOGO') {
       const buyLine = scopedLines.find((line) => line.sku === effect.buySku);
       const getLine = scopedLines.find((line) => line.sku === effect.getSku);
-      if (buyLine === undefined || getLine === undefined || getLine.remainingSubtotal.lte(ZERO)) {
+      // A gift that the caller added at 0.00 was not bought, so it earns nothing
+      if (
+        buyLine === undefined ||
+        buyLine.originalSubtotal.lte(ZERO) ||
+        getLine === undefined ||
+        getLine.remainingSubtotal.lte(ZERO)
+      ) {
         const detail = `BOGO rule "${rule.id}" missing required buy/get SKU among its targeted items, or remaining balance`;
         rejectedPromos.push({ ruleId: rule.id, reason: 'NO_ELIGIBLE_ITEMS', detail });
         auditTrail.push({ stage: 'PRORATION_APPLY', ruleId: rule.id, action: 'SKIP', detail });
@@ -1106,7 +1116,7 @@ function applyRules(
         stage: 'PRORATION_APPLY',
         ruleId: rule.id,
         action: 'APPLY',
-        detail: `Applied BOGO (${eligibleGetUnits}x ${getLine.sku} at ${discountPercent.toFixed(0)}% off)`,
+        detail: `Applied BOGO (${eligibleGetUnits}x ${getLine.sku} at ${discountPercent.toString()}% off)`,
         discountAmount: toMoney(appliedTotal, currency),
         skuAllocations: allocationRecord,
       });

@@ -141,7 +141,7 @@ The engine looks nothing up, so the caller sends what it knows about the custome
 - `discountPercent` makes it a partial discount, such as "50" for half off.
 - The shopper must have the free unit in the cart: three shoes for "buy 2, get 1". A smaller cart is rejected with `NO_ELIGIBLE_ITEMS`.
 - Each unit can be in only one bundle or BOGO. This rule uses the cheapest units as its bought ones too, which leaves the dearest for later offers.
-- Items listed at 0.00, such as gifts, do not count. Without `appliesTo`, the rule covers the whole cart.
+- Items listed at 0.00, such as gifts, do not count as bought units in either type. Without `appliesTo`, `BOGO_ANY` covers the whole cart.
 
 ### Tiered discounts
 A shopper gets the highest tier reached, and it covers every targeted item or unit, not just those past the threshold. List tiers in ascending order.
