@@ -482,6 +482,27 @@ describe('calculate()', () => {
   });
 });
 
+describe('evaluationId and unit prices', () => {
+  const idFor = (amount: string) =>
+    calculate(makeBaseInput({
+      items: [{ sku: 'BOLT', quantity: 100, unitPrice: { amount, currency: 'USD' } }],
+    })).evaluationId;
+
+  it('tells apart prices that differ by less than a cent', () => {
+    expect(idFor('0.0149')).not.toBe(idFor('0.01'));
+  });
+
+  it('is the same however a price is written', () => {
+    expect(idFor('0.5')).toBe(idFor('0.50'));
+    expect(idFor('0.5000')).toBe(idFor('0.50'));
+    expect(idFor('0.0140')).toBe(idFor('0.014'));
+  });
+
+  it('stays the same as before for prices in whole cents', () => {
+    expect(idFor('0.50')).toBe('1df0696d963db538a0ae05b80a983de62372acc4c0e9e4c7ac6aa01e285451a8');
+  });
+});
+
 describe('coupon codes', () => {
   const vip: PromoRule = {
     id: 'VIP',
@@ -623,6 +644,26 @@ describe('BOGO unit consumption', () => {
     }));
     expect(result.appliedRuleIds).toEqual(['AB', 'AA']);
     expect(result.totalItemDiscount.amount).toBe('20.00');
+  });
+
+  it('does not count a gift at 0.00 as a bought unit', () => {
+    const rules = [bogo('BUY-GIFT', 1, 'GIFT', 1, 'A', 1)];
+    const withGiftAt = (amount: string) =>
+      calculate(makeBaseInput({
+        items: [{ ...item('GIFT', 1), unitPrice: { amount, currency: 'USD' } }, item('A', 1)],
+        rules,
+      }));
+    expect(withGiftAt('0.00').appliedRuleIds).toEqual([]);
+    expect(withGiftAt('0.00').rejectedPromos[0]?.reason).toBe('NO_ELIGIBLE_ITEMS');
+    expect(withGiftAt('5.00').appliedRuleIds).toEqual(['BUY-GIFT']);
+  });
+
+  it('shows a fractional percentage unrounded in the audit trail', () => {
+    const result = calculate(makeBaseInput({
+      items: [item('A', 2)],
+      rules: [bogo('BOGO', 1, 'A', 1, 'A', 1, '12.5')],
+    }));
+    expect(result.auditTrail.find(({ action }) => action === 'APPLY')?.detail).toContain('at 12.5% off');
   });
 
   it('uses no units when a BOGO rule produces no discount', () => {
