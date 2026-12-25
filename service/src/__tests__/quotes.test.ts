@@ -36,6 +36,16 @@ describe('quotes', () => {
     expect((await quote({ selection: 'BEST_DEAL', items })).grandTotal).toEqual(usd('40.00'));
   });
 
+  it('prices a paid item and a gift of the same SKU on two lines', async () => {
+    await h.live(percentOff('TEN', '10'));
+    const paid = { lineId: '1', sku: 'TOTE', quantity: 1, unitPrice: usd('25.00') };
+    const gift = { ...paid, lineId: '2', unitPrice: usd('0.00') };
+    const body = await quote({ items: [paid, gift] });
+    expect(body.grandTotal).toEqual(usd('22.50'));
+    expect(body.lineItems.map(({ lineId }: any) => lineId)).toEqual(['1', '2']);
+    expect((await h.post('quotes', cart({ items: [paid, paid] }))).status).toBe(422);
+  });
+
   it('works for a store without rules', async () => {
     expect((await quote()).grandTotal).toEqual(usd('100.00'));
   });

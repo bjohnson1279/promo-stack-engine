@@ -7,6 +7,8 @@ export interface Money {
 }
 
 export interface CartItem {
+  /** Tells apart lines with the same SKU, so it must be unique in the cart. Defaults to the SKU. */
+  readonly lineId?: string;
   readonly sku: string;
   readonly quantity: number;
   readonly unitPrice: Money;
@@ -89,7 +91,7 @@ export type PromoEffect =
       readonly tiers: readonly SpendTier[];
     }
   | {
-      /** Each SKU is counted on its own, and the highest tier it reaches applies to all its units. */
+      /** Each SKU is counted on its own, over all its lines, and the highest tier it reaches applies to all its units. */
       readonly type: 'TIERED_QUANTITY';
       /** In ascending threshold order. */
       readonly tiers: readonly QuantityTier[];
@@ -198,10 +200,13 @@ export interface AuditEntry {
   readonly action: string;
   readonly detail: string;
   readonly discountAmount?: Money;
+  /** A SKU on several lines has one entry, with the sum of its lines. */
   readonly skuAllocations?: Readonly<Record<string, Money>>;
 }
 
 export interface LineItemAdjustment {
+  /** The cart line's `lineId`, or its SKU if it had none. */
+  readonly lineId: string;
   readonly sku: string;
   readonly quantity: number;
   readonly originalSubtotal: Money;
@@ -271,6 +276,7 @@ export interface PromoEvaluationResult {
 }
 
 export interface LineItemDiffDelta {
+  readonly lineId: string;
   readonly sku: string;
   readonly legacyFinalSubtotal: Money;
   readonly candidateFinalSubtotal: Money;
