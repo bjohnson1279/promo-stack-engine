@@ -29,6 +29,7 @@ The dev server treats every request as one fixed user who may do everything. It 
 | `POST /v1/rules/{id}/preview` | Runs the engine's `diff()` on a cart: the live rules against the live rules with the latest version. Ignores limits |
 | `POST /v1/rules/{id}/publish` | Puts the latest version live, or a paused rule live again |
 | `POST /v1/rules/{id}/pause` | Takes a rule off |
+| `GET /v1/rule-findings` | [Checks](#rule-checks) all live rules against each other |
 | `POST /v1/quotes` | Prices a cart and counts nothing |
 | `PUT /v1/checkouts/{id}/hold` | Takes the uses and budget a cart needs, for 15 minutes |
 | `POST /v1/checkouts/{id}/confirm` | Keeps them for good |
@@ -75,6 +76,17 @@ In AWS, every call needs an access token from Cognito. API Gateway checks its si
 - `PUT` and `publish` take the `revision` you last read, and answer 409 if the rule has changed since. `pause` does not, so stopping an offer never fails over someone else's edit.
 - Publishing a changed limit adds the difference to what is left. Pausing and publishing again does not refill it.
 - A limit that is removed and later added goes on from its old count. It does not start full again.
+
+### Rule checks
+
+The engine's [rule set check](../README.md#checking-a-rule-set) runs on every create, edit, and publish.
+
+- A rule whose `startsAt` is not before its `endsAt` is refused with 422 `INVALID_RULE`.
+- The other findings are in `warnings` in the answer, and the change goes through. They compare the rule with the live rules, and list only what involves this rule.
+- A rule with limits never counts as always in the way, because it can run out.
+- The currency of a budget is not checked.
+
+`MARKET_CURRENCIES` lists the currency of each market. The dev server and the [AWS setup](../infra/README.md#before-the-first-deployment) default to the US only, `{"US":"USD"}`. To add a market later, add it to the list, such as `{"US":"USD","DE":"EUR"}`. No code changes.
 
 ### Quotes
 

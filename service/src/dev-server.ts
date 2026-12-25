@@ -5,6 +5,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { ROUTES } from './access.js';
 import { buildApp, buildServices } from './app.js';
+import { parseMarketCurrencies } from './definition.js';
 import { createLocalTables } from './tables.js';
 
 const endpoint = process.env['DYNAMODB_ENDPOINT'] ?? 'http://127.0.0.1:8000';
@@ -24,6 +25,7 @@ const app = await buildApp({
   client,
   tables,
   identify: () => ({ storeId: 'dev', actor: 'local-developer', permissions: Object.values(ROUTES) }),
+  marketCurrencies: parseMarketCurrencies(process.env['MARKET_CURRENCIES'] ?? '{"US":"USD"}'),
   logger: true,
 });
 

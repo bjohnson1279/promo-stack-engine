@@ -7,6 +7,7 @@ import type { APIGatewayProxyEventV2WithJWTAuthorizer } from 'aws-lambda';
 import type { FastifyRequest } from 'fastify';
 import { identifyClaims, type Client } from './access.js';
 import { buildApp } from './app.js';
+import { parseMarketCurrencies } from './definition.js';
 import { ServiceError } from './errors.js';
 import { connect, requireEnv } from './lambda-env.js';
 
@@ -23,7 +24,13 @@ function identify(request: FastifyRequest) {
   return identity;
 }
 
-const app = await buildApp({ ...connect(), identify, logger: true });
+const app = await buildApp({
+  ...connect(),
+  identify,
+  // Only the admin function has it, since checkout does not check rules
+  marketCurrencies: parseMarketCurrencies(process.env['MARKET_CURRENCIES']),
+  logger: true,
+});
 
 export const handler = awsLambdaFastify(app);
 

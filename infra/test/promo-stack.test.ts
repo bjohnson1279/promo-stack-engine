@@ -7,7 +7,11 @@ import { PromoStack } from '../lib/promo-stack.js';
 let template: Template;
 beforeAll(() => {
   const app = new App();
-  template = Template.fromStack(new PromoStack(app, 'Test', { stage: 'dev', storeId: 'main', alarmEmail: 'a@example.com' }));
+  template = Template.fromStack(
+    new PromoStack(app, 'Test', {
+      stage: 'dev', storeId: 'main', alarmEmail: 'a@example.com', marketCurrencies: { US: 'USD', DE: 'EUR' },
+    }),
+  );
 });
 
 const resources = (type: string): [string, any][] => Object.entries(template.findResources(type));
@@ -53,6 +57,13 @@ describe('permissions', () => {
     expect(access('Admin')).toEqual(['rules: DeleteItem GetItem PutItem Query UpdateItem', 'usage: GetItem UpdateItem']);
     expect(access('Expiry')).toEqual(['index: Query', 'usage: GetItem PutItem UpdateItem']);
   });
+});
+
+it('tells the admin function the currency of each market', () => {
+  const settings = resources('AWS::Lambda::Function')
+    .map(([id, { Properties }]) => [id.replace(/Function.*/, ''), Properties.Environment?.Variables?.MARKET_CURRENCIES])
+    .filter(([, value]) => value !== undefined);
+  expect(settings).toEqual([['Admin', '{"US":"USD","DE":"EUR"}']]);
 });
 
 describe('tables', () => {

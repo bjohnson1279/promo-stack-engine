@@ -122,6 +122,7 @@ describe('Lambda functions', () => {
       DYNAMODB_ENDPOINT: process.env['DYNAMODB_ENDPOINT'] ?? 'http://127.0.0.1:8000',
       RULES_TABLE: own.rules, USAGE_TABLE: own.usage,
       CLIENTS: JSON.stringify({ web: { storeId, kind: 'checkout' }, tool: { storeId, kind: 'admin' } }),
+      MARKET_CURRENCIES: JSON.stringify({ DE: 'EUR' }),
     });
     const { handler } = await import('../lambda-api.js');
     const call = async (...args: Parameters<typeof event>) => {
@@ -133,6 +134,10 @@ describe('Lambda functions', () => {
     const created = await call('POST', '/v1/rules', rule, person('[publisher]'));
     expect(created).toMatchObject({ status: 201, body: { updatedBy: 'user:u-1' } });
     expect((await call('POST', '/v1/rules/TEN/publish', { revision: 1 }, person('[publisher]'))).status).toBe(200);
+    const mismatched = { rule: percentOff('DE', '10', { markets: ['DE'], minSubtotal: usd('5.00') }) };
+    expect((await call('POST', '/v1/rules', mismatched, person('[editor]'))).body.warnings).toMatchObject([
+      { code: 'CURRENCY_MISMATCH' },
+    ]);
 
     expect((await call('POST', '/v1/quotes', cart(), server())).body.grandTotal).toEqual(usd('90.00'));
     const expected = { grandTotal: usd('90.00') };

@@ -1,4 +1,5 @@
 export { calculate, diff } from './domain/engine.js';
+export { checkRules } from './domain/rule-check.js';
 export { prorateLargestRemainder, type ProrationTarget } from './domain/prorate.js';
 export {
   DomainValidationError,
@@ -25,11 +26,15 @@ export {
   type QuantityTier,
   type RejectedPromo,
   type RejectionReason,
+  type RuleCheckInput,
   type RuleDiscount,
+  type RuleFinding,
+  type RuleFindingCode,
   type SpendTier,
 } from './domain/types.js';
 export {
   CustomerDetailsSchema,
+  MarketCurrenciesSchema,
   PromoEvaluationInputSchema,
   PromoRuleSchema,
 } from './api/schemas.js';

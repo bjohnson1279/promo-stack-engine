@@ -15,6 +15,7 @@ export const ROUTES = {
   'POST /v1/rules/:ruleId/preview': 'rules:edit',
   'POST /v1/rules/:ruleId/publish': 'rules:publish',
   'POST /v1/rules/:ruleId/pause': 'rules:publish',
+  'GET /v1/rule-findings': 'rules:read',
   'POST /v1/quotes': 'quote',
   'PUT /v1/checkouts/:checkoutId/hold': 'redeem',
   'POST /v1/checkouts/:checkoutId/confirm': 'redeem',

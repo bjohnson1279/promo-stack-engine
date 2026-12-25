@@ -568,4 +568,42 @@ describe('Fastify REST API routes', () => {
     expect(body.title).toBe('Not Found');
     expect(body.instance).toBe('/v1/does-not-exist');
   });
+
+  describe('POST /v1/promotions/check', () => {
+    const rule = (id: string, extra: object = {}) => ({
+      id, name: id, priority: 10, stackable: true, effect: { type: 'PERCENT_OFF_ORDER', percent: '10' }, ...extra,
+    });
+    const check = (payload: object) => app.inject({ method: 'POST', url: '/v1/promotions/check', payload });
+
+    it('returns the findings of a rule set', async () => {
+      const res = await check({
+        rules: [
+          rule('A', { startsAt: '2026-07-01T00:00:00Z', endsAt: '2026-06-01T00:00:00Z' }),
+          rule('B', { code: 'SAVE' }),
+          rule('C', { code: 'save', markets: ['DE'], minSubtotal: { amount: '5.00', currency: 'USD' } }),
+        ],
+        marketCurrencies: { DE: 'EUR' },
+      });
+      expect(res.statusCode).toBe(200);
+      const { findings } = res.json();
+      expect(findings.map((f: { code: string; ruleId: string }) => [f.code, f.ruleId])).toEqual([
+        ['INVERTED_SCHEDULE', 'A'],
+        ['CURRENCY_MISMATCH', 'C'],
+      ]);
+      expect(findings[0]).toMatchObject({ severity: 'ERROR', relatedRuleIds: [] });
+    });
+
+    it('answers with no findings for a sound set', async () => {
+      expect((await check({ rules: [rule('A')] })).json()).toEqual({ findings: [] });
+    });
+
+    it.each<[string, object, number]>([
+      ['a misspelled option', { rules: [], marketCurrency: { DE: 'EUR' } }, 400],
+      ['an unknown currency', { rules: [], marketCurrencies: { DE: 'DEM' } }, 400],
+      ['more than 1000 rules', { rules: Array.from({ length: 1001 }, (_, i) => rule(`R${i}`)) }, 400],
+      ['a duplicate rule id', { rules: [rule('A'), rule('A')] }, 422],
+    ])('refuses %s', async (_label, payload, status) => {
+      expect((await check(payload)).statusCode).toBe(status);
+    });
+  });
 });

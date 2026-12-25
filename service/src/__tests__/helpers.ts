@@ -3,7 +3,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import type { FastifyInstance } from 'fastify';
 import { ROUTES, type Permission } from '../access.js';
-import { buildApp } from '../app.js';
+import { buildApp, type AppOptions } from '../app.js';
 import { createLocalTables, keys } from '../tables.js';
 
 export const NOW = '2026-06-15T12:00:00.000Z';
@@ -45,7 +45,12 @@ export interface Harness {
 }
 
 /** An app on its own store, so that tests never see each other's rules. */
-export async function startApp(options: { storeId?: string; now?: () => Date; permissions?: readonly Permission[] } = {}): Promise<Harness> {
+export async function startApp(options: {
+  storeId?: string;
+  now?: () => Date;
+  permissions?: readonly Permission[];
+  marketCurrencies?: NonNullable<AppOptions['marketCurrencies']>;
+} = {}): Promise<Harness> {
   await createLocalTables(client, tables);
   const storeId = options.storeId ?? `store-${randomUUID()}`;
   const app = await buildApp({
@@ -53,6 +58,7 @@ export async function startApp(options: { storeId?: string; now?: () => Date; pe
     tables,
     identify: () => ({ storeId, actor: 'brenda', permissions: options.permissions ?? Object.values(ROUTES) }),
     now: options.now ?? (() => new Date(NOW)),
+    marketCurrencies: options.marketCurrencies ?? {},
   });
   const call = async (method: 'GET' | 'POST' | 'PUT', path: string, payload?: object) => {
     const res = await app.inject({ method, url: `/v1/${path}`, ...(payload !== undefined ? { payload } : {}) });

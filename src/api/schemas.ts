@@ -1,9 +1,10 @@
 import { z } from 'zod';
+import { CURRENCY_CODES } from '../domain/types.js';
 
 const NON_NEGATIVE_DECIMAL_REGEX = /^\d+(\.\d{1,4})?$/;
 const SIGNED_DECIMAL_REGEX = /^-?\d+(\.\d{1,4})?$/;
 
-export const CurrencyCodeSchema = z.enum(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
+export const CurrencyCodeSchema = z.enum(CURRENCY_CODES);
 
 export const MoneySchema = z.object({
   amount: z
@@ -193,6 +194,31 @@ export const PromoDiffInputSchema = z.object({
   selection: PromoSelectionSchema.optional(),
   legacyRules: z.array(PromoRuleSchema),
   candidateRules: z.array(PromoRuleSchema),
+});
+
+const MAX_CHECKED_RULES = 1000;
+
+/** The currency that carts in each market use, such as { "US": "USD" }. */
+export const MarketCurrenciesSchema = z.record(z.string().min(1), CurrencyCodeSchema);
+
+// Strict, so a misspelled option is an error instead of a check that silently does not run
+export const RuleCheckInputSchema = z.strictObject({
+  rules: z.array(PromoRuleSchema).max(MAX_CHECKED_RULES),
+  marketCurrencies: MarketCurrenciesSchema.optional(),
+  asOf: z.string().datetime({ offset: true }).optional(),
+  limitedRuleIds: z.array(z.string().min(1)).optional(),
+});
+
+export const RuleFindingSchema = z.object({
+  code: z.enum(['INVERTED_SCHEDULE', 'DUPLICATE_CODE', 'SHADOWED_RULE', 'CURRENCY_MISMATCH']),
+  severity: z.enum(['ERROR', 'WARNING']),
+  ruleId: z.string(),
+  relatedRuleIds: z.array(z.string()).readonly(),
+  message: z.string(),
+});
+
+export const RuleCheckResultSchema = z.object({
+  findings: z.array(RuleFindingSchema).readonly(),
 });
 
 export const RejectionReasonSchema = z.enum([

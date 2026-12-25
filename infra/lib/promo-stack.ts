@@ -22,6 +22,7 @@ import {
   type StackProps,
 } from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
+import type { CurrencyCode } from 'promo-stack-engine';
 import { GROUPS, ROUTES, scopeFor, SCOPES, type Client, type Permission } from '../../service/src/access.js';
 import { HELD_INDEX } from '../../service/src/tables.js';
 
@@ -33,6 +34,8 @@ export interface PromoStackProps extends StackProps {
   readonly storeId: string;
   /** Gets the alarms. Without it they show in CloudWatch only. */
   readonly alarmEmail?: string | undefined;
+  /** The currency of each market, for the rule checks. A market that is not listed is not checked. */
+  readonly marketCurrencies?: Readonly<Record<string, CurrencyCode>>;
   /** Where sign-in may return to. The default suits a tool on the admin's own machine. */
   readonly adminCallbackUrls?: readonly string[];
 }
@@ -59,7 +62,10 @@ export class PromoStack extends Stack {
     };
 
     const checkout = this.createFunction('Checkout', 'lambda-api.ts', environment);
-    const admin = this.createFunction('Admin', 'lambda-api.ts', environment);
+    const admin = this.createFunction('Admin', 'lambda-api.ts', {
+      ...environment,
+      MARKET_CURRENCIES: JSON.stringify(settings.marketCurrencies ?? {}),
+    });
     const { CLIENTS: _clients, ...tableNames } = environment;
     const expiry = this.createFunction('Expiry', 'lambda-expiry.ts', tableNames, Duration.seconds(50));
 

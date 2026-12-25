@@ -21,8 +21,9 @@ flowchart LR
 ### Zero-I/O Domain Boundary (`src/domain/`)
 Only `decimal.js`, `node:crypto` (`createHash`), and internal domain modules are permitted inside `src/domain/`. No HTTP, database, filesystem (`fs`), environment reads, or wall-clock (`Date.now()`) calls exist in domain logic — evaluation time is passed explicitly via `asOf`.
 
-- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `EarnedGift`, `GiftDelta`, `ItemSelector`, `CustomerDetails`, `CustomerConditions`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `RuleDiscount`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `DomainValidationError`).
+- **`src/domain/types.ts`** — Core domain types (`CurrencyCode`, `Money`, `CartItem`, `PromoEffect`, `BundleItem`, `SpendTier`, `QuantityTier`, `EarnedGift`, `GiftDelta`, `ItemSelector`, `CustomerDetails`, `CustomerConditions`, `ExclusivityGroup`, `PromoRule`, `PromoSelection`, `RejectedPromo`, `RuleDiscount`, `AuditEntry`, `PromoEvaluationResult`, `PromoDiffResult`, `RuleCheckInput`, `RuleFinding`, `DomainValidationError`).
 - **`src/domain/prorate.ts`** — `prorateLargestRemainder()` implementing the Largest Remainder (Hamilton) method in integer cents with deterministic ASCII SKU ascending tie-breaking.
+- **`src/domain/rule-check.ts`** — `checkRules(input)`, which [looks for mistakes](#checking-a-rule-set) in a rule set.
 - **`src/domain/engine.ts`** — `calculate(input)` and `diff(baseInput, legacyRules, candidateRules)` using SHA-256 canonical hashing (`evaluationId`), explicit `asOf` ISO timestamps, and a 5-stage deterministic pipeline:
   1. `MARKET_FILTER` — Market, active window (`asOf`), coupon code, [customer](#customer-conditions), currency, and `minSubtotal` checks. A rule with a `code` applies only when the input's `codes` includes it (case-insensitive).
   2. `PRIORITY_SORT` — Deterministic priority ascending, tie-broken by `rule.id` ascending.
@@ -251,6 +252,35 @@ The engine has no catalog or stock data, so it returns the gift, and your cart a
 ### Validating stored rules
 The package exports `PromoRuleSchema`, the Zod schema the API uses for a rule, so a service that stores rules can check them the same way. It also exports `PromoEvaluationInputSchema`, `CustomerDetailsSchema`, and `registerErrorHandlers`. `calculate()` still makes some checks of its own, such as tier order.
 
+### Checking a rule set
+`checkRules()` and `POST /v1/promotions/check` look for likely mistakes in a set of rules, without a cart:
+
+```json
+{
+  "rules": [],
+  "marketCurrencies": { "US": "USD", "DE": "EUR" },
+  "asOf": "2026-06-15T12:00:00.000Z"
+}
+```
+
+| Finding | Severity | Means |
+| --- | --- | --- |
+| `INVERTED_SCHEDULE` | `ERROR` | `startsAt` is not before `endsAt` |
+| `DUPLICATE_CODE` | `WARNING` | Two rules that can be active in the same market, time, and currency have the same coupon code |
+| `SHADOWED_RULE` | `WARNING` | An earlier rule always applies first and blocks this one |
+| `CURRENCY_MISMATCH` | `WARNING` | The rule's amounts are not in the currency of a market it targets, or are in more than one currency |
+
+Each finding has a `ruleId`, the `relatedRuleIds`, and a `message`. The answer is a 200 whatever it finds. A rule that `evaluate` would refuse is an error here too.
+
+- `marketCurrencies` is optional. Only the markets listed in it are compared with a rule's `markets`. A rule for every market is reported when none of the listed markets uses its currency.
+- `asOf` is optional. Rules that ended before it are not compared with others.
+- `limitedRuleIds` is optional. It lists rules that can run out, which never count as always in the way.
+- A rule is blocked by an earlier one that does not stack or shares its `exclusivityGroup`. A rule that does not stack is also blocked by any earlier one that applies.
+- `SHADOWED_RULE` is reported only when it is certain, so finding nothing does not prove that every rule can be reached. Bundles, BOGOs, and tiers never count as always applying. It assumes `PRIORITY` selection, because `BEST_DEAL` can still choose the later rule.
+- One request can check up to 1000 rules.
+
+`evaluate` and `diff` do not run these checks, and still accept such rules.
+
 ### Choosing between conflicting rules
 The optional `selection` input decides which rules win when they cannot all apply. It works on both `evaluate` and `diff`, where it covers both rule sets.
 
@@ -266,6 +296,7 @@ An evaluation that would need to compare more than 256 combinations is a validat
 - `GET /docs` & `GET /docs/json` — Swagger UI and OpenAPI 3.1.0 specification generated directly from Zod schemas.
 - `POST /v1/promotions/evaluate` — Deterministic promotional stacking evaluation.
 - `POST /v1/promotions/diff` — Shadow-validation comparison of legacy vs. candidate rule sets.
+- `POST /v1/promotions/check` — [Rule set check](#checking-a-rule-set) for likely mistakes, without a cart.
 - All 4xx/5xx responses return RFC 7807 `application/problem+json` payloads.
 
 ### Promo service (`service/`)

@@ -8,6 +8,7 @@ import {
   type ZodTypeProvider,
 } from 'fastify-type-provider-zod';
 import { calculate, diff } from '../domain/engine.js';
+import { checkRules } from '../domain/rule-check.js';
 import { registerErrorHandlers } from './error-handler.js';
 import {
   HealthResponseSchema,
@@ -16,6 +17,8 @@ import {
   PromoDiffResultSchema,
   PromoEvaluationInputSchema,
   PromoEvaluationResultSchema,
+  RuleCheckInputSchema,
+  RuleCheckResultSchema,
 } from './schemas.js';
 
 export interface BuildServerOptions {
@@ -114,6 +117,23 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
       const { legacyRules, candidateRules, ...baseInput } = request.body;
       return diff(baseInput, legacyRules, candidateRules);
     },
+  );
+
+  typedApp.post(
+    '/v1/promotions/check',
+    {
+      schema: {
+        tags: ['Promotions'],
+        summary: 'Check a rule set for likely mistakes, without a cart',
+        body: RuleCheckInputSchema,
+        response: {
+          200: RuleCheckResultSchema,
+          400: ProblemDetailsSchema,
+          422: ProblemDetailsSchema,
+        },
+      },
+    },
+    async (request) => ({ findings: checkRules(request.body) }),
   );
 
   return app;
