@@ -510,9 +510,7 @@ export function normalizeRules(rules: readonly PromoRule[]): PromoRule[] {
         if (rule.effect.discountPercent !== undefined) {
           parsePercentage(rule.effect.discountPercent, `rules[${rule.id}].effect.discountPercent`);
         }
-        if (rule.effect.type === 'BOGO_ANY') {
-          validateMaxPerOrder(rule.effect.maxPerOrder, `rules[${rule.id}].effect.maxPerOrder`);
-        }
+        validateMaxPerOrder(rule.effect.maxPerOrder, `rules[${rule.id}].effect.maxPerOrder`);
         break;
       case 'TIERED_SPEND': {
         const field = `rules[${rule.id}].effect.tiers`;
@@ -1189,6 +1187,7 @@ function applyRules(
       let picked: ReturnType<typeof pickCheapestUnits>;
       let getUnits: number;
       let times = '';
+      const maxUses = effect.maxPerOrder ?? Number.POSITIVE_INFINITY;
       if (effect.type === 'BOGO_ANY' || effect.buySku === effect.getSku) {
         const lines =
           effect.type === 'BOGO_ANY'
@@ -1196,7 +1195,7 @@ function applyRules(
             : scopedLines.filter((line) => line.sku === effect.buySku && line.remainingSubtotal.gt(ZERO));
         const uses = Math.min(
           Math.floor(countUnitsLeft(lines) / (effect.buyQuantity + effect.getQuantity)),
-          (effect.type === 'BOGO_ANY' ? effect.maxPerOrder : undefined) ?? Number.POSITIVE_INFINITY,
+          maxUses,
         );
         getUnits = uses * effect.getQuantity;
         times = effect.type === 'BOGO_ANY' ? `${uses}x ` : '';
@@ -1205,7 +1204,7 @@ function applyRules(
         // A gift that the caller added at 0.00 was not bought, so it earns nothing
         const buyLines = scopedLines.filter((line) => line.sku === effect.buySku && isPaid(line));
         const getLines = scopedLines.filter((line) => line.sku === effect.getSku && line.remainingSubtotal.gt(ZERO));
-        const uses = Math.floor(countUnitsLeft(buyLines) / effect.buyQuantity);
+        const uses = Math.min(Math.floor(countUnitsLeft(buyLines) / effect.buyQuantity), maxUses);
         getUnits = Math.min(countUnitsLeft(getLines), uses * effect.getQuantity);
         const buyUnits = Math.ceil(getUnits / effect.getQuantity) * effect.buyQuantity;
         picked = [...pickCheapestUnits(getLines, getUnits, 0), ...pickCheapestUnits(buyLines, 0, buyUnits)];

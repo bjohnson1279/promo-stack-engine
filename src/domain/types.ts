@@ -81,7 +81,10 @@ export type PromoEffect =
       readonly buyQuantity: number;
       readonly getSku: string;
       readonly getQuantity: number;
+      /** Defaults to 100, which is free. */
       readonly discountPercent?: string;
+      /** How many times the offer applies in one cart. Omitted means no limit. */
+      readonly maxPerOrder?: number;
     }
   | {
       /**

@@ -71,6 +71,12 @@ describe('drafts and versions', () => {
 
 describe('validation', () => {
   it.each<[string, object]>([
+    ['a misspelled BOGO cap', {
+      rule: {
+        ...percentOff('X', '10'),
+        effect: { type: 'BOGO', buySku: 'A', buyQuantity: 1, getSku: 'B', getQuantity: 1, maxPerOrdr: 1 },
+      },
+    }],
     ['a misspelled condition', { rule: percentOff('X', '10', { customerConditons: { firstOrderOnly: true } }) }],
     ['a misspelled cap inside the effect', {
       rule: percentOff('X', '10', { effect: { type: 'PERCENT_OFF_ORDER', percent: '10', maxDiscout: usd('5.00') } }),
