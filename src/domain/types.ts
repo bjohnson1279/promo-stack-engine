@@ -63,6 +63,19 @@ export type PromoEffect =
       readonly price: Money;
     }
   | {
+      /**
+       * Sells any N of the rule's items for one price. Units of different SKUs count
+       * together, and the units with the highest list prices go in first. Set appliesTo
+       * on the rule to limit it to a category.
+       */
+      readonly type: 'BUNDLE_ANY';
+      /** How many units make one bundle. */
+      readonly quantity: number;
+      readonly price: Money;
+      /** How many bundles one cart can have. Omitted means no limit. */
+      readonly maxPerOrder?: number;
+    }
+  | {
       readonly type: 'BOGO';
       readonly buySku: string;
       readonly buyQuantity: number;

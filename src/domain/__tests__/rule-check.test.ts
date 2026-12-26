@@ -249,6 +249,7 @@ describe('SHADOWED_RULE', () => {
       ['first is free shipping, which gives nothing when shipping is free', { effect: { type: 'FREE_SHIPPING' } }, {}, false],
       ['both are about shipping', { effect: { type: 'FREE_SHIPPING' } }, { effect: { type: 'PERCENT_OFF_SHIPPING', percent: '50' } }, true],
       ['first is a BOGO', { effect: { type: 'BOGO_ANY', buyQuantity: 1, getQuantity: 1 } }, {}, false],
+      ['first is a price for any items', { effect: { type: 'BUNDLE_ANY', quantity: 1, price: money('1.00') } }, {}, false],
       ['first is tiered', { effect: { type: 'TIERED_SPEND', tiers: [{ minSubtotal: money('50.00'), percent: '5' }] } }, { effect: fixed('5.00') }, false],
     ])('%s', (_label, a, b, expected) => {
       expect(shadowed([first(a), second(b)])).toEqual(expected ? SHADOWED : []);

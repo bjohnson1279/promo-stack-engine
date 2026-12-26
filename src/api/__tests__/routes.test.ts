@@ -264,6 +264,7 @@ describe('Fastify REST API routes', () => {
         type: 'FIXED_OFF_SKU', targetSkus: ['A'], amount: usd('5.00'), maxDiscount: usd('5.00'),
       }, '95.00'],
       ['a bundle price', { type: 'BUNDLE', items: [{ sku: 'A', quantity: 3 }], price: usd('25.00') }, '85.00'],
+      ['a capped price for any items', { type: 'BUNDLE_ANY', quantity: 3, price: usd('25.00'), maxPerOrder: 2 }, '90.00'],
       ['a capped category BOGO', { type: 'BOGO_ANY', buyQuantity: 2, getQuantity: 1, maxPerOrder: 2 }, '80.00'],
     ])('applies %s', async (_label, effect, total) => {
       const res = await evaluate(effect);
@@ -287,6 +288,7 @@ describe('Fastify REST API routes', () => {
       }],
       ['a fixed discount with no target SKUs', { type: 'FIXED_OFF_SKU', targetSkus: [], amount: usd('5.00') }],
       ['a bundle with no items', { type: 'BUNDLE', items: [], price: usd('5.00') }],
+      ['a misspelled bundle cap', { type: 'BUNDLE_ANY', quantity: 3, price: usd('25.00'), maxPerOrdr: 2 }],
       ['a misspelled BOGO cap', { type: 'BOGO_ANY', buyQuantity: 2, getQuantity: 1, maxPerOrdr: 2 }],
       ['a misspelled bundle item field', {
         type: 'BUNDLE', items: [{ sku: 'A', quantity: 1, qty: 3 }], price: usd('5.00'),

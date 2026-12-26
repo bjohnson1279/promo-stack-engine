@@ -1215,6 +1215,101 @@ describe('fixed-price bundles', () => {
   });
 });
 
+describe('any items for one price', () => {
+  const usd = (amount: string) => ({ amount, currency: 'USD' as const });
+  const shirt = (sku: string, price: string, quantity = 1, extra: Partial<CartItem> = {}): CartItem => ({
+    sku, quantity, unitPrice: usd(price), category: 'shirts', ...extra,
+  });
+  type AnyBundle = Extract<PromoRule['effect'], { type: 'BUNDLE_ANY' }>;
+  const anyShirts = (effect: Partial<AnyBundle> = {}, extra: Partial<PromoRule> = {}): PromoRule => ({
+    id: 'SHIRTS', name: 'Any 3 shirts for $40', priority: 5, stackable: true,
+    appliesTo: { categories: ['shirts'] },
+    effect: { type: 'BUNDLE_ANY', quantity: 3, price: usd('40.00'), ...effect },
+    ...extra,
+  });
+  const run = (items: CartItem[], rules: PromoRule[], overrides: Partial<PromoEvaluationInput> = {}) =>
+    calculate(makeBaseInput({ items, rules, ...overrides }));
+  const discounts = (result: ReturnType<typeof calculate>) =>
+    Object.fromEntries(
+      result.lineItems.filter((l) => l.totalDiscount.amount !== '0.00').map((l) => [l.lineId, l.totalDiscount.amount]),
+    );
+  const four = [shirt('A', '20.00'), shirt('B', '18.00'), shirt('C', '15.00'), shirt('D', '12.00')];
+
+  it('bundles the dearest shirts, and ignores other categories', () => {
+    const socks: CartItem = { sku: 'SOCKS', quantity: 3, unitPrice: usd('50.00'), category: 'socks' };
+    const result = run([...four, socks], [anyShirts()]);
+    // 20 + 18 + 15 = 53.00 for 40.00
+    expect(result.totalItemDiscount.amount).toBe('13.00');
+    expect(discounts(result)).toEqual({ A: '4.91', B: '4.41', C: '3.68' });
+  });
+
+  it('covers the whole cart without appliesTo', () => {
+    const { appliesTo: _appliesTo, ...rule } = anyShirts();
+    const items = [shirt('A', '30.00'), shirt('B', '20.00'), shirt('MUG', '10.00', 1, { category: 'mugs' })];
+    expect(run(items, [rule]).finalSubtotal.amount).toBe('40.00');
+  });
+
+  it('sells several bundles, up to maxPerOrder', () => {
+    const items = [shirt('A', '20.00', 4), shirt('B', '16.00', 3)]; // 7 units, 2 bundles
+    expect(run(items, [anyShirts()]).totalItemDiscount.amount).toBe('32.00');
+    expect(discounts(run(items, [anyShirts({ maxPerOrder: 1 })]))).toEqual({ A: '20.00' });
+  });
+
+  it('stops before a bundle that costs more than its items', () => {
+    const items = [shirt('A', '20.00', 3), shirt('B', '10.00', 3)];
+    expect(discounts(run(items, [anyShirts()]))).toEqual({ A: '20.00' });
+  });
+
+  it('is rejected when there are too few items, or none that a bundle makes cheaper', () => {
+    const reasons = (items: CartItem[]) => run(items, [anyShirts()]).rejectedPromos.map(({ reason }) => reason);
+    expect(reasons(four.slice(0, 2))).toEqual(['NO_ELIGIBLE_ITEMS']);
+    expect(reasons([])).toEqual(['NO_ELIGIBLE_ITEMS']);
+    expect(reasons([shirt('A', '10.00', 6)])).toEqual(['ZERO_DISCOUNT']);
+  });
+
+  it('does not count a gift at 0.00', () => {
+    const items = [shirt('A', '30.00', 2), shirt('A', '0.00', 1, { lineId: 'gift' })];
+    expect(run(items, [anyShirts()]).rejectedPromos[0]?.reason).toBe('NO_ELIGIBLE_ITEMS');
+  });
+
+  it('is worth the same before and after a percentage off', () => {
+    const ten = (priority: number): PromoRule => ({
+      id: 'TEN', name: '10% off', priority, stackable: true, effect: { type: 'PERCENT_OFF_ORDER', percent: '10' },
+    });
+    const items = four.slice(0, 3);
+    expect(run(items, [anyShirts(), ten(1)]).finalSubtotal.amount).toBe('36.00');
+    expect(run(items, [anyShirts(), ten(9)]).finalSubtotal.amount).toBe('36.00');
+  });
+
+  it('leaves used units out of later offers, and the other way round', () => {
+    const bogo = (priority: number): PromoRule => ({
+      id: 'BOGO', name: 'BOGO', priority, stackable: true, effect: { type: 'BOGO_ANY', buyQuantity: 1, getQuantity: 1 },
+    });
+    // The bundle takes A, B, and C, so the BOGO is left with one unit
+    expect(run(four, [anyShirts(), bogo(9)]).appliedRuleIds).toEqual(['SHIRTS']);
+    expect(run(four, [anyShirts(), bogo(1)]).appliedRuleIds).toEqual(['BOGO']);
+  });
+
+  it('competes with other offers on the same items in a best deal', () => {
+    const half: PromoRule = {
+      id: 'HALF', name: 'BOGO', priority: 1, stackable: true, effect: { type: 'BOGO_ANY', buyQuantity: 1, getQuantity: 1, maxPerOrder: 1 },
+    };
+    // The BOGO frees D for 12.00, and the bundle saves 13.00
+    expect(run(four, [half, anyShirts()], { selection: 'BEST_DEAL' }).appliedRuleIds).toEqual(['SHIRTS']);
+  });
+
+  it('is rejected for a price in another currency', () => {
+    const rule = anyShirts({ price: { amount: '40.00', currency: 'EUR' } });
+    expect(run(four, [rule]).rejectedPromos[0]?.reason).toBe('CURRENCY_MISMATCH');
+  });
+
+  it('refuses invalid settings', () => {
+    for (const effect of [{ quantity: 0 }, { quantity: 1.5 }, { maxPerOrder: 0 }, { price: usd('-1.00') }]) {
+      expect(() => run(four, [anyShirts(effect)])).toThrow(DomainValidationError);
+    }
+  });
+});
+
 describe('BOGO across a category', () => {
   const usd = (amount: string) => ({ amount, currency: 'USD' as const });
   const shoe = (sku: string, price: string, quantity = 1, tags: string[] = []): CartItem => ({
@@ -2001,6 +2096,7 @@ describe('best-deal selection', () => {
             items: [{ sku: 'S0', quantity: 1 + random(2) }, { sku: `S${1 + random(2)}`, quantity: 1 }],
             price: usd(String(random(60))),
           },
+          { type: 'BUNDLE_ANY', quantity: 1 + random(3), price: usd(String(random(60))), maxPerOrder: 1 + random(2) },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1 + random(2), getSku: sku(), getQuantity: 1 },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1, getSku: sku(), getQuantity: 1, discountPercent: '50' },
           { type: 'BOGO_ANY', buyQuantity: 1 + random(2), getQuantity: 1 + random(2), maxPerOrder: 1 + random(2) },
