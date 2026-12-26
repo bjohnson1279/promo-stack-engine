@@ -173,7 +173,7 @@ The engine looks nothing up, so the caller sends what it knows about the custome
 
 - The free units are the cheapest in the whole targeted set, not the cheapest of each three. Six shoes give two free units: the two cheapest of the six.
 - "Cheapest" means the lowest list price, so the choice does not depend on which other discounts ran first. The free unit then comes off at its current price, net of those discounts. Use `excludes` to keep clearance items out.
-- `maxPerOrder` caps how many times the offer applies. With a `getQuantity` of 2 and a `maxPerOrder` of 1, two units are free. Omit it for no limit.
+- `maxPerOrder` caps how many times either type applies in one order. With a `getQuantity` of 2 and a `maxPerOrder` of 1, two units are free. Omit it for no limit. Check the spelling on `BOGO`: `evaluate` ignores a field it does not know there, and answers 400 for one on `BOGO_ANY`. The promo service refuses both.
 - `discountPercent` makes it a partial discount, such as "50" for half off.
 - The shopper must have the free unit in the cart: three shoes for "buy 2, get 1". A smaller cart is rejected with `NO_ELIGIBLE_ITEMS`.
 - Each unit can be in only one bundle or BOGO. `BOGO_ANY` uses the cheapest units as its bought ones too, which leaves the dearest for later offers.

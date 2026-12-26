@@ -265,6 +265,9 @@ describe('Fastify REST API routes', () => {
       }, '95.00'],
       ['a bundle price', { type: 'BUNDLE', items: [{ sku: 'A', quantity: 3 }], price: usd('25.00') }, '85.00'],
       ['a capped price for any items', { type: 'BUNDLE_ANY', quantity: 3, price: usd('25.00'), maxPerOrder: 2 }, '90.00'],
+      ['a capped BOGO', {
+        type: 'BOGO', buySku: 'A', buyQuantity: 1, getSku: 'A', getQuantity: 1, maxPerOrder: 2,
+      }, '80.00'],
       ['a capped category BOGO', { type: 'BOGO_ANY', buyQuantity: 2, getQuantity: 1, maxPerOrder: 2 }, '80.00'],
     ])('applies %s', async (_label, effect, total) => {
       const res = await evaluate(effect);
@@ -290,6 +293,9 @@ describe('Fastify REST API routes', () => {
       ['a bundle with no items', { type: 'BUNDLE', items: [], price: usd('5.00') }],
       ['a misspelled bundle cap', { type: 'BUNDLE_ANY', quantity: 3, price: usd('25.00'), maxPerOrdr: 2 }],
       ['a misspelled BOGO cap', { type: 'BOGO_ANY', buyQuantity: 2, getQuantity: 1, maxPerOrdr: 2 }],
+      ['a zero BOGO cap', {
+        type: 'BOGO', buySku: 'A', buyQuantity: 1, getSku: 'A', getQuantity: 1, maxPerOrder: 0,
+      }],
       ['a misspelled bundle item field', {
         type: 'BUNDLE', items: [{ sku: 'A', quantity: 1, qty: 3 }], price: usd('5.00'),
       }],

@@ -623,10 +623,13 @@ describe('BOGO unit consumption', () => {
   });
   const bogo = (
     id: string, priority: number, buySku: string, buyQuantity: number, getSku: string,
-    getQuantity: number, discountPercent = '100',
+    getQuantity: number, discountPercent = '100', maxPerOrder?: number,
   ): PromoRule => ({
     id, name: id, priority, stackable: true,
-    effect: { type: 'BOGO', buySku, buyQuantity, getSku, getQuantity, discountPercent },
+    effect: {
+      type: 'BOGO', buySku, buyQuantity, getSku, getQuantity, discountPercent,
+      ...(maxPerOrder !== undefined ? { maxPerOrder } : {}),
+    },
   });
 
   it('does not make everything free when two BOGO rules mirror each other', () => {
@@ -658,6 +661,40 @@ describe('BOGO unit consumption', () => {
     }));
     expect(result.appliedRuleIds).toEqual(['AB', 'AA']);
     expect(result.totalItemDiscount.amount).toBe('20.00');
+  });
+
+  it.each<[string, string, number, number | undefined, string]>([
+    ['two SKUs without a cap', 'B', 1, undefined, '60.00'],
+    ['two SKUs, one use', 'B', 1, 1, '10.00'],
+    ['two SKUs, two uses', 'B', 1, 2, '20.00'],
+    ['two free units per use', 'B', 2, 2, '40.00'],
+    ['a cap above what the cart earns', 'B', 1, 50, '60.00'],
+    ['one SKU without a cap', 'A', 1, undefined, '30.00'],
+    ['one SKU, two uses', 'A', 1, 2, '20.00'],
+  ])('limits the uses in one order: %s', (_label, getSku, getQuantity, maxPerOrder, total) => {
+    const result = calculate(makeBaseInput({
+      items: [item('A', 6), item('B', 8)],
+      rules: [bogo('CAPPED', 1, 'A', 1, getSku, getQuantity, '100', maxPerOrder)],
+    }));
+    expect(result.totalItemDiscount.amount).toBe(total);
+  });
+
+  it('leaves the units past the cap to a later offer', () => {
+    // AB uses one A and one B, which leaves two of A for AA
+    const result = calculate(makeBaseInput({
+      items: [item('A', 3), item('B', 3)],
+      rules: [bogo('AB', 1, 'A', 1, 'B', 1, '100', 1), bogo('AA', 2, 'A', 1, 'A', 1)],
+    }));
+    expect(result.appliedRuleIds).toEqual(['AB', 'AA']);
+    expect(result.totalItemDiscount.amount).toBe('20.00');
+  });
+
+  it('throws DomainValidationError for a cap that is not a positive integer', () => {
+    for (const cap of [0, -1, 1.5]) {
+      expect(() => calculate(makeBaseInput({
+        items: [item('A', 2)], rules: [bogo('AB', 1, 'A', 1, 'B', 1, '100', cap)],
+      }))).toThrow(DomainValidationError);
+    }
   });
 
   it('does not count a gift at 0.00 as a bought unit', () => {
@@ -2098,7 +2135,7 @@ describe('best-deal selection', () => {
           },
           { type: 'BUNDLE_ANY', quantity: 1 + random(3), price: usd(String(random(60))), maxPerOrder: 1 + random(2) },
           { type: 'BOGO', buySku: sku(), buyQuantity: 1 + random(2), getSku: sku(), getQuantity: 1 },
-          { type: 'BOGO', buySku: sku(), buyQuantity: 1, getSku: sku(), getQuantity: 1, discountPercent: '50' },
+          { type: 'BOGO', buySku: sku(), buyQuantity: 1, getSku: sku(), getQuantity: 1, discountPercent: '50', maxPerOrder: 1 + random(2) },
           { type: 'BOGO_ANY', buyQuantity: 1 + random(2), getQuantity: 1 + random(2), maxPerOrder: 1 + random(2) },
           {
             type: 'TIERED_SPEND',
