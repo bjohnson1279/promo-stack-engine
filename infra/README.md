@@ -5,10 +5,10 @@ CDK code for the [promo service](../service/README.md). **Nothing is deployed fr
 ## What it creates
 
 - **API Gateway** (HTTP API): one route for each entry in `ROUTES` in [`access.ts`](../service/src/access.ts), each behind a token check
-- **Lambda** (Node.js 24, arm64): one function for checkout, one for admin, and one that gives back expired holds every minute. Each has its own role, with only the DynamoDB calls it makes. The checkout function cannot change rules
+- **Lambda** (Node.js 24, arm64): one function for checkout, one for admin, one that gives back expired holds every minute, and one for the [nightly upkeep](../service/README.md#nightly-upkeep). Each has its own role, with only the DynamoDB calls it makes. The checkout function cannot change rules
 - **DynamoDB**: the rules and usage tables, with point-in-time recovery and deletion protection. They stay if the stack is deleted
 - **Cognito**: people sign in by invitation with an authenticator app, in the groups `viewer`, `editor`, and `publisher`. The checkout backend has its own app client
-- **CloudWatch**: logs kept for one month, and alarms for API errors, slow checkouts, conflicts, and an expiry job that fails or stops
+- **CloudWatch**: logs kept for one month, and alarms for API errors, slow checkouts, conflicts, usage counts that differ from the checkouts, and scheduled jobs that fail or stop
 
 There is no VPC and no secret in the code.
 
@@ -47,10 +47,12 @@ Pass `alarmEmail` on every deploy, because leaving it out removes the subscripti
 
 `marketCurrencies` in [`cdk.json`](cdk.json) lists the currency of each market, for the rule checks. It holds only the US for now. To open a market, add it there, such as `"DE": "EUR"`, and deploy. It changes only what the checks warn about, never which carts are priced.
 
+`keepCheckoutDays` in the same file sets how long finished checkouts are kept, 180 days by default. A removed checkout cannot be brought back except from a table backup.
+
 After deploying, add people in the Cognito console and put each in one group. The checkout backend gets a token from `TokenUrl` with its client ID and secret. It should reuse that token for its full hour, because Cognito charges for each one.
 
 ## Not built yet
 
-- Alarms for a budget under 10% and for counters that differ from the history
-- Removal of old checkouts
+- An alarm for a budget under 10%
+- A tool to correct a counter that the nightly check found to be wrong
 - An admin UI. The admin app client returns to `http://localhost:8976/callback`, which suits a command-line tool

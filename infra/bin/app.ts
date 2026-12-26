@@ -10,6 +10,11 @@ if (stage !== 'dev' && stage !== 'production') {
   throw new Error(`The stage must be "dev" or "production", not "${stage}"`);
 }
 
+const keepCheckoutDays = Number(app.node.tryGetContext('keepCheckoutDays'));
+if (!Number.isInteger(keepCheckoutDays) || keepCheckoutDays < 1) {
+  throw new Error('keepCheckoutDays must be a whole number of days, at least 1');
+}
+
 new PromoStack(app, `Promo-${stage}`, {
   stage: stage satisfies Stage,
   storeId: app.node.tryGetContext('store') ?? 'main',
@@ -17,6 +22,7 @@ new PromoStack(app, `Promo-${stage}`, {
   marketCurrencies: parseMarketCurrencies(
     typeof marketCurrencies === 'object' ? JSON.stringify(marketCurrencies) : marketCurrencies,
   ),
+  keepCheckoutDays,
   description: 'Promo rules, usage limits, and budgets',
   terminationProtection: stage === 'production',
   tags: { app: 'promo', stage },

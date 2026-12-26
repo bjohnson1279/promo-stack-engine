@@ -4,6 +4,7 @@
   "versionReporting": false,
   "context": {
     "marketCurrencies": { "US": "USD" },
+    "keepCheckoutDays": 180,
     "@aws-cdk/aws-signer:signingProfileNamePassedToCfn": true,
     "@aws-cdk/core:newStyleStackSynthesis": true,
     "@aws-cdk/core:stackRelativeExports": true,

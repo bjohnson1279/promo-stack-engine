@@ -20,6 +20,7 @@ import { LimitsSchema, RuleIdSchema, StoredRuleSchema, type RuleDefinition } fro
 import { ServiceError } from './errors.js';
 import { LiveRulesCache, RuleStore, type Caller, type RuleHead } from './rule-store.js';
 import type { TableNames } from './tables.js';
+import { Upkeep } from './upkeep.js';
 import { leftOfLimits, UsageStore } from './usage-store.js';
 
 declare module 'fastify' {
@@ -109,7 +110,14 @@ export function buildServices({ client, tables, now = () => new Date() }: Servic
   const rules = new RuleStore(db, tables, now);
   const usage = new UsageStore(db, tables);
   const live = new LiveRulesCache(rules);
-  return { now, rules, usage, live, checkouts: new CheckoutService(db, tables, live, usage, now) };
+  return {
+    now,
+    rules,
+    usage,
+    live,
+    checkouts: new CheckoutService(db, tables, live, usage, now),
+    upkeep: new Upkeep(db, tables, now),
+  };
 }
 
 export async function buildApp(options: AppOptions): Promise<FastifyInstance> {

@@ -23,6 +23,8 @@ export const keys = {
   liveRule: (storeId: string, ruleId: string) => ({ PK: `STORE#${storeId}#LIVE`, SK: `RULE#${ruleId}` }),
   liveMarker: (storeId: string) => ({ PK: `STORE#${storeId}#LIVE_VERSION`, SK: 'HEAD' }),
   ruleTotal: (storeId: string, ruleId: string) => ({ PK: `STORE#${storeId}#USAGE#${ruleId}`, SK: 'TOTAL' }),
+  /** What removed checkouts took. Apart from the total, so that removing never holds up a checkout. */
+  ruleRemoved: (storeId: string, ruleId: string) => ({ PK: `STORE#${storeId}#USAGE#${ruleId}`, SK: 'REMOVED' }),
   customerUse: (storeId: string, customerId: string, ruleId: string) => ({
     PK: `STORE#${storeId}#CUSTOMER#${customerId}`,
     SK: `RULE#${ruleId}`,
@@ -33,6 +35,9 @@ export const keys = {
     SK: `V#${String(version).padStart(7, '0')}`,
   }),
 } as const;
+
+/** The store in the key of a rule head, for a job that covers all stores. */
+export const storeOfRuleHead = (PK: string): string => PK.slice('STORE#'.length, -'#RULES'.length);
 
 /** Finds holds by expiry time, across stores. Only checkouts with an active hold set `heldBucket`. */
 export const HELD_INDEX = 'held-by-expiry';

@@ -4,7 +4,7 @@ import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import type { FastifyInstance } from 'fastify';
 import { ROUTES, type Permission } from '../access.js';
 import { buildApp, type AppOptions } from '../app.js';
-import { createLocalTables, keys } from '../tables.js';
+import { createLocalTables, keys, type TableNames } from '../tables.js';
 
 export const NOW = '2026-06-15T12:00:00.000Z';
 export const tables = { rules: 'test-promo-rules', usage: 'test-promo-usage' };
@@ -47,15 +47,18 @@ export interface Harness {
 /** An app on its own store, so that tests never see each other's rules. */
 export async function startApp(options: {
   storeId?: string;
+  /** Set for a job that covers all stores and would change those of other tests. */
+  tables?: TableNames;
   now?: () => Date;
   permissions?: readonly Permission[];
   marketCurrencies?: NonNullable<AppOptions['marketCurrencies']>;
 } = {}): Promise<Harness> {
-  await createLocalTables(client, tables);
+  const own = options.tables ?? tables;
+  await createLocalTables(client, own);
   const storeId = options.storeId ?? `store-${randomUUID()}`;
   const app = await buildApp({
     client,
-    tables,
+    tables: own,
     identify: () => ({ storeId, actor: 'brenda', permissions: options.permissions ?? Object.values(ROUTES) }),
     now: options.now ?? (() => new Date(NOW)),
     marketCurrencies: options.marketCurrencies ?? {},
@@ -65,7 +68,7 @@ export async function startApp(options: {
     return { status: res.statusCode, body: res.json() };
   };
   const update = (Key: Record<string, string>, UpdateExpression: string, ExpressionAttributeValues: object) =>
-    db.send(new UpdateCommand({ TableName: tables.usage, Key, UpdateExpression, ExpressionAttributeValues }));
+    db.send(new UpdateCommand({ TableName: own.usage, Key, UpdateExpression, ExpressionAttributeValues }));
   return {
     storeId,
     app,

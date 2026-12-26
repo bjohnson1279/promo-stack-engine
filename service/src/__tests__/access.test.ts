@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { describe, expect, it } from 'vitest';
 import { GROUPS, identifyClaims, ROUTES, scopeFor, type Client, type Permission } from '../access.js';
 import { buildApp } from '../app.js';
-import { createLocalTables } from '../tables.js';
-import { cart, client, percentOff, startApp, tables, usd } from './helpers.js';
+import { createLocalTables, keys } from '../tables.js';
+import { cart, client, db, percentOff, startApp, tables, usd } from './helpers.js';
 
 const clients: Record<string, Client> = {
   web: { storeId: 'main', kind: 'checkout' },
@@ -112,9 +113,10 @@ describe('Lambda functions', () => {
     isBase64Encoded: false,
   });
 
-  it('serve the API and the expiry job', async () => {
-    // Tables of their own, because the expiry job uses the real time and would end the holds of other tests
-    const own = { rules: 'test-lambda-rules', usage: 'test-lambda-usage' };
+  it('serve the API, the expiry job, and the upkeep job', async () => {
+    // Tables of their own, because the jobs cover all stores and use the real time
+    const suffix = randomUUID();
+    const own = { rules: `test-lambda-rules-${suffix}`, usage: `test-lambda-usage-${suffix}` };
     await createLocalTables(client, own);
     const storeId = `store-${randomUUID()}`;
     Object.assign(process.env, {
@@ -122,7 +124,7 @@ describe('Lambda functions', () => {
       DYNAMODB_ENDPOINT: process.env['DYNAMODB_ENDPOINT'] ?? 'http://127.0.0.1:8000',
       RULES_TABLE: own.rules, USAGE_TABLE: own.usage,
       CLIENTS: JSON.stringify({ web: { storeId, kind: 'checkout' }, tool: { storeId, kind: 'admin' } }),
-      MARKET_CURRENCIES: JSON.stringify({ DE: 'EUR' }),
+      MARKET_CURRENCIES: JSON.stringify({ DE: 'EUR' }), KEEP_CHECKOUT_DAYS: '180',
     });
     const { handler } = await import('../lambda-api.js');
     const call = async (...args: Parameters<typeof event>) => {
@@ -150,6 +152,18 @@ describe('Lambda functions', () => {
     const { handler: expire } = await import('../lambda-expiry.js');
     await expire();
     expect((await call('POST', '/v1/checkouts/c1/confirm', { revision: 1 }, server())).body.status).toBe('CONFIRMED');
+
+    const { handler: keepUp } = await import('../lambda-upkeep.js');
+    const context = { getRemainingTimeInMillis: () => 60_000 };
+    await keepUp({}, context);
+    // A use that no checkout took. The run fails, which sets off the alarm
+    await db.send(
+      new UpdateCommand({
+        TableName: own.usage, Key: keys.ruleTotal(storeId, 'TEN'), UpdateExpression: 'ADD usesLeft :n',
+        ExpressionAttributeValues: { ':n': -5 },
+      }),
+    );
+    await expect(keepUp({}, context)).rejects.toThrow('1 counters differ');
   });
 });
 

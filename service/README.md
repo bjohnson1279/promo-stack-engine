@@ -177,7 +177,8 @@ The answer has `status`, `expiresAt`, the `quote`, and a `revision`. Send that b
 - `checkout.ts`: hold, confirm, release, and expiry
 - `access.ts`: who may call each route, and how a token becomes a caller
 - `app.ts`: the HTTP routes. `identify` works out who is calling, and has no default
-- `lambda-api.ts`, `lambda-expiry.ts`: the entry points of the Lambda functions
+- `upkeep.ts`: the nightly counter check, and removal of old checkouts
+- `lambda-api.ts`, `lambda-expiry.ts`, `lambda-upkeep.ts`: the entry points of the Lambda functions
 - `tables.ts`: table names and keys. Every key starts with the store, so stores never see each other's data
 
 Publishing writes the rule, its counters, and a version marker in one DynamoDB transaction. Each quote reads the marker and reloads the rules only when it has moved, so a publish or pause reaches the next quote.
@@ -186,4 +187,14 @@ A checkout, its counters, and a history row change in one transaction too, and t
 
 `expireHolds()` gives back the holds that ran out, across all stores. The dev server runs it every minute, and so does a schedule in AWS.
 
-Not built yet: a check that the counters match the history, and removal of old checkouts.
+### Nightly upkeep
+
+In AWS, a job runs every night at 09:00 UTC, across all stores. The dev server does not run it.
+
+1. **It checks the counters.** What each limit, budget, and customer count says was taken must match the history of the checkouts. Checkouts go on meanwhile. One that changed within a minute of the reading makes the expected value a range, and a customer count that changed that recently waits for the next night.
+2. **It removes old checkouts.** A confirmed, released, or expired checkout goes 180 days after its last change, with its history. What it took moves to a running total, so counts and limits stay right.
+
+- A difference is logged with the rule and both numbers, and fails the run, which sets off an alarm. The job never changes a counter to fix it. It also keeps that store's old checkouts until the counts match again, because they are the evidence.
+- Confirming or releasing a removed checkout answers 404 `CHECKOUT_NOT_FOUND`, so an order cancelled after that does not give its use back.
+- A removed checkout ID counts as new. Never use the ID of an old order again.
+- `keepCheckoutDays` in [`cdk.json`](../infra/cdk.json) sets the 180 days.
