@@ -41,7 +41,7 @@ export interface HoldRequest {
 }
 
 /** What a checkout took from one rule's counters. Giving it back reverses exactly this. */
-interface Take {
+export interface Take {
   readonly ruleId: string;
   /** Set when the rule was limited per customer: the limit at that moment. */
   readonly customerLimit?: number;
@@ -143,7 +143,7 @@ function isClash(error: unknown): boolean {
   );
 }
 
-async function retryClashes<T>(run: () => Promise<T>): Promise<T> {
+export async function retryClashes<T>(run: () => Promise<T>): Promise<T> {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     try {
       return await run();
@@ -428,6 +428,8 @@ export class CheckoutService {
           TableName: this.tables.usage,
           Item: {
             ...keys.checkoutHistory(storeId, checkoutId, version),
+            storeId,
+            checkoutId,
             status,
             customerId: next.request.cart.customer?.id,
             // What is counted from here on. The difference to the row before is what changed
@@ -475,17 +477,25 @@ export class CheckoutService {
     const updates: TransactItems = [];
     for (const { customerId, ruleId, uses, limit } of customers.values()) {
       if (uses !== 0) {
+        const values = {
+          ':uses': uses,
+          ':storeId': next.storeId,
+          ':customerId': customerId,
+          ':ruleId': ruleId,
+          ':at': next.updatedAt,
+        };
         updates.push({
           Update: {
             TableName,
             Key: keys.customerUse(next.storeId, customerId, ruleId),
-            UpdateExpression: 'ADD used :uses',
+            UpdateExpression:
+              'ADD used :uses SET storeId = :storeId, customerId = :customerId, ruleId = :ruleId, changedAt = :at',
             ...(uses > 0
               ? {
                   ConditionExpression: 'attribute_not_exists(used) OR used < :limit',
-                  ExpressionAttributeValues: { ':uses': uses, ':limit': limit },
+                  ExpressionAttributeValues: { ...values, ':limit': limit },
                 }
-              : { ExpressionAttributeValues: { ':uses': uses } }),
+              : { ExpressionAttributeValues: values }),
           },
         });
       }

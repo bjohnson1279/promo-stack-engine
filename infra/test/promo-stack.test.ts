@@ -10,6 +10,7 @@ beforeAll(() => {
   template = Template.fromStack(
     new PromoStack(app, 'Test', {
       stage: 'dev', storeId: 'main', alarmEmail: 'a@example.com', marketCurrencies: { US: 'USD', DE: 'EUR' },
+      keepCheckoutDays: 180,
     }),
   );
 });
@@ -56,6 +57,7 @@ describe('permissions', () => {
     expect(access('Checkout')).toEqual(['rules: GetItem Query', 'usage: GetItem PutItem UpdateItem']);
     expect(access('Admin')).toEqual(['rules: DeleteItem GetItem PutItem Query UpdateItem', 'usage: GetItem UpdateItem']);
     expect(access('Expiry')).toEqual(['index: Query', 'usage: GetItem PutItem UpdateItem']);
+    expect(access('Upkeep')).toEqual(['rules: GetItem Scan', 'usage: DeleteItem GetItem Query Scan UpdateItem']);
   });
 });
 
@@ -120,11 +122,19 @@ describe('sign-in', () => {
   });
 });
 
+it('runs upkeep every night, with the time to keep checkouts', () => {
+  template.hasResourceProperties('AWS::Events::Rule', { ScheduleExpression: 'cron(0 9 * * ? *)' });
+  template.hasResourceProperties('AWS::Lambda::Function', {
+    Timeout: 900,
+    Environment: { Variables: Match.objectLike({ KEEP_CHECKOUT_DAYS: '180' }) },
+  });
+});
+
 it('runs expiry every minute, and sends every alarm somewhere', () => {
   template.hasResourceProperties('AWS::Events::Rule', { ScheduleExpression: 'rate(1 minute)' });
   template.hasResourceProperties('AWS::SNS::Subscription', { Protocol: 'email', Endpoint: 'a@example.com' });
   const alarms = resources('AWS::CloudWatch::Alarm');
-  expect(alarms).toHaveLength(5);
+  expect(alarms).toHaveLength(7);
   for (const [, { Properties }] of alarms) {
     expect(Properties.AlarmActions).toHaveLength(1);
   }

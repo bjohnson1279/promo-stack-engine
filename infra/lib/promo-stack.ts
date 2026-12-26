@@ -36,6 +36,8 @@ export interface PromoStackProps extends StackProps {
   readonly alarmEmail?: string | undefined;
   /** The currency of each market, for the rule checks. A market that is not listed is not checked. */
   readonly marketCurrencies?: Readonly<Record<string, CurrencyCode>>;
+  /** How long a checkout stays on record after it was confirmed, released, or ran out. */
+  readonly keepCheckoutDays: number;
   /** Where sign-in may return to. The default suits a tool on the admin's own machine. */
   readonly adminCallbackUrls?: readonly string[];
 }
@@ -69,12 +71,21 @@ export class PromoStack extends Stack {
     const { CLIENTS: _clients, ...tableNames } = environment;
     const expiry = this.createFunction('Expiry', 'lambda-expiry.ts', tableNames, Duration.seconds(50));
 
+    const upkeep = this.createFunction(
+      'Upkeep',
+      'lambda-upkeep.ts',
+      { ...tableNames, KEEP_CHECKOUT_DAYS: String(settings.keepCheckoutDays) },
+      Duration.minutes(15),
+    );
+
     // Only what each function calls. A transaction needs the permission of each write in it
     allow(checkout, tables.rules, ['GetItem', 'Query']);
     allow(checkout, tables.usage, ['GetItem', 'PutItem', 'UpdateItem']);
     allow(admin, tables.rules, ['GetItem', 'Query', 'PutItem', 'UpdateItem', 'DeleteItem']);
     allow(admin, tables.usage, ['GetItem', 'UpdateItem']);
     allow(expiry, tables.usage, ['GetItem', 'PutItem', 'UpdateItem']);
+    allow(upkeep, tables.rules, ['GetItem', 'Scan']);
+    allow(upkeep, tables.usage, ['GetItem', 'Query', 'Scan', 'UpdateItem', 'DeleteItem']);
     expiry.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['dynamodb:Query'],
@@ -89,8 +100,15 @@ export class PromoStack extends Stack {
       targets: [new targets.LambdaFunction(expiry, { retryAttempts: 0 })],
     });
 
+    new events.Rule(this, 'UpkeepSchedule', {
+      description: 'Checks the promo counters and removes old checkouts',
+      // Early morning in the US
+      schedule: events.Schedule.cron({ minute: '0', hour: '9' }),
+      targets: [new targets.LambdaFunction(upkeep, { retryAttempts: 0 })],
+    });
+
     const api = this.createApi(auth, { checkout, admin });
-    this.createAlarms(api, checkout, expiry, tables.usage);
+    this.createAlarms(api, { checkout, expiry, upkeep }, tables.usage);
 
     new CfnOutput(this, 'ApiUrl', { value: api.apiEndpoint });
     new CfnOutput(this, 'TokenUrl', { value: `${auth.domain.baseUrl()}/oauth2/token` });
@@ -245,8 +263,7 @@ export class PromoStack extends Stack {
 
   private createAlarms(
     api: apigw.HttpApi,
-    checkout: lambda.IFunction,
-    expiry: lambda.IFunction,
+    { checkout, expiry, upkeep }: Record<'checkout' | 'expiry' | 'upkeep', lambda.IFunction>,
     usage: dynamodb.ITable,
   ): void {
     const topic = new sns.Topic(this, 'Alarms');
@@ -282,6 +299,20 @@ export class PromoStack extends Stack {
     alarm('ExpiryStopped', {
       alarmDescription: 'The expiry job does not run, so uses stay locked',
       metric: expiry.metricInvocations({ period }),
+      threshold: 1,
+      evaluationPeriods: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    alarm('UpkeepErrors', {
+      alarmDescription: 'A usage counter differs from the checkouts, or the nightly upkeep failed. Its log says which',
+      metric: upkeep.metricErrors({ period }),
+      threshold: 1,
+      evaluationPeriods: 1,
+    });
+    alarm('UpkeepStopped', {
+      alarmDescription: 'The nightly upkeep does not run, so nothing checks the counters',
+      metric: upkeep.metricInvocations({ period: Duration.days(1) }),
       threshold: 1,
       evaluationPeriods: 2,
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
