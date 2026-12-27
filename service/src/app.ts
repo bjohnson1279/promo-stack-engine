@@ -4,15 +4,19 @@ import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyServerO
 import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import {
   checkRules,
-  createProblemDetails,
-  CustomerDetailsSchema,
   diff,
-  PromoEvaluationInputSchema,
-  registerErrorHandlers,
-  sendProblem,
   type CurrencyCode,
   type RuleFinding,
 } from 'promo-stack-engine';
+import {
+  CustomerDetailsSchema,
+  PromoEvaluationInputSchema,
+} from 'promo-stack-engine/schemas';
+import {
+  createProblemDetails,
+  registerErrorHandlers,
+  sendProblem,
+} from 'promo-stack-engine/api';
 import { z } from 'zod';
 import { ROUTES, type Identity, type Permission } from './access.js';
 import { CheckoutService } from './checkout.js';

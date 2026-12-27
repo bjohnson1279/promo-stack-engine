@@ -13,7 +13,7 @@ services:
     restart: unless-stopped
 
   dev:
-    image: node:22-alpine
+    image: node:24-alpine
     profiles: ["dev"]
     working_dir: /app
     volumes:
@@ -27,7 +27,7 @@ services:
     command: sh -c "npm ci && npm run dev"
 
   test:
-    image: node:22-alpine
+    image: node:24-alpine
     profiles: ["test"]
     working_dir: /app
     volumes:

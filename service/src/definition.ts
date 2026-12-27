@@ -1,4 +1,5 @@
-import { checkRules, MarketCurrenciesSchema, PromoRuleSchema, type CurrencyCode, type PromoRule } from 'promo-stack-engine';
+import { checkRules, type CurrencyCode, type PromoRule } from 'promo-stack-engine';
+import { MarketCurrenciesSchema, PromoRuleSchema } from 'promo-stack-engine/schemas';
 import { z } from 'zod';
 import { ServiceError } from './errors.js';
 

@@ -1,6 +1,6 @@
 # promo-stack-engine
 
-A stateless, zero-I/O promotional stacking and rule-evaluation engine in TypeScript (Node.js 22 ESM) with deterministic `calculate()`, shadow-validation `diff()`, and a Fastify REST API wrapper with OpenAPI 3.1 docs and RFC 7807 Problem Details error responses.
+A stateless, zero-I/O promotional stacking and rule-evaluation engine in TypeScript (Node.js 24 ESM) with deterministic `calculate()`, shadow-validation `diff()`, and a Fastify REST API wrapper with OpenAPI 3.1 docs and RFC 7807 Problem Details error responses.
 
 ## Architecture
 
@@ -454,6 +454,31 @@ The engine takes its rules with every request and remembers nothing. The [promo 
 }
 ```
 
+## Deployment Targets
+
+A single zero-I/O core (`src/domain/`) powers four deployment and usage targets:
+
+1. **Importable TypeScript/ESM Library (zero HTTP dependencies)**
+   ```ts
+   import { calculate, diff, prorateLargestRemainder } from 'promo-stack-engine';
+   import { PromoEvaluationInputSchema } from 'promo-stack-engine/schemas';
+   // Optional Fastify factory:
+   import { buildApp } from 'promo-stack-engine/api';
+   ```
+2. **Standalone Node.js Server (`src/server.ts`)**
+   ```bash
+   npm run build
+   HOST=0.0.0.0 PORT=3000 npm start
+   ```
+   Set `ENABLE_DOCS=false` to disable `/docs` and OpenAPI registration in hardened environments.
+3. **Docker Container (`Dockerfile`)**
+   ```bash
+   docker build -t promo-stack-engine .
+   docker run -p 3000:3000 promo-stack-engine
+   ```
+4. **AWS Lambda (`src/lambda.ts`)**
+   Point your Lambda function handler at `dist/lambda.handler` (uses `@fastify/aws-lambda` with `enableDocs: false` and caches the initialized Fastify proxy across warm invocations).
+
 ## Quick Start
 
 ### Local Development
@@ -462,11 +487,33 @@ The engine takes its rules with every request and remembers nothing. The [promo 
 npm install
 npm run typecheck
 npm test
+npm run bench
 npm run build
 npm start
 ```
 
 Server defaults to `HOST=0.0.0.0` and `PORT=3000`. OpenAPI UI is available at `http://localhost:3000/docs`.
+
+## Property-Based Invariants & Benchmarks
+
+### Mathematical Invariants (`src/domain/__tests__/invariants.property.test.ts`)
+Verified across hundreds of randomized carts, promo rules, item selectors, coupon codes, and permutations using `fast-check`:
+- **Exact Penny Conservation (`prorateLargestRemainder` & `calculate`):** Line-item subtotals, discounts, shipping, and `grandTotal` reconcile to the exact cent with zero rounding drift.
+- **Zero-Floor Non-Negativity:** No line item, shipping total, or `grandTotal` ever drops below `0.00`.
+- **Strict Input-Order Invariance:** Permuting `items`, `rules`, `tags`, and `codes` yields an identical SHA-256 `evaluationId`, `grandTotal`, line-item breakdown, `appliedRuleIds`, and `rejectedPromos`.
+- **Rule Partitioning & Mutual Exclusion:** Every rule appears in either `appliedRuleIds` or `rejectedPromos` (never both), at most one rule per `exclusivityGroup` is applied, and non-stackable rules never co-apply with any other rule.
+- **Shadow-Diff Identity & Anti-Symmetry (`diff`):** `diff(base, A, A)` is always an exact match (`0.00` deltas), and `diff(base, A, B)` has exact negated financial deltas and swapped added/removed rules compared to `diff(base, B, A)`.
+
+### Microbenchmarks (`npm run bench`)
+Run via `tsx src/domain/__tests__/engine.bench.ts` using `node:perf_hooks`:
+
+| Scenario | Iterations | ops/sec | mean (ms) | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `calculate()` — small cart (3 items, 4 rules) | 2,000 | 1,208 | 0.828 | 0.500 | 2.224 | 5.536 |
+| `calculate()` — medium cart (12 items, 15 rules) | 1,000 | 217 | 4.616 | 4.009 | 8.056 | 11.925 |
+| `calculate()` — large cart (50 items, 40 rules) | 300 | 25 | 40.129 | 38.175 | 58.327 | 68.590 |
+| `diff()` — shadow validation (12 items, 15 vs 13 rules) | 500 | 106 | 9.438 | 8.636 | 15.461 | 18.646 |
+| `prorateLargestRemainder()` — 50 SKUs | 2,000 | 771 | 1.296 | 0.864 | 3.185 | 6.936 |
 
 ### Docker
 
@@ -482,6 +529,6 @@ docker compose --profile test run --rm test
 ```
 
 ## CI & Security Automation
-- **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 22 and 24 for pushes and PRs to `main`. A second job tests the [promo service](service/README.md) against a local DynamoDB. A third synthesizes its [AWS setup](infra/README.md), with no AWS account.
+- **CI** (`.github/workflows/ci.yml`): Runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on Node 24 for pushes and PRs to `main`. A second job tests the [promo service](service/README.md) against a local DynamoDB. A third synthesizes its [AWS setup](infra/README.md), with no AWS account.
 - **Dependabot Alerts & Auto-Merge** (`.github/dependabot.yml` + `.github/workflows/dependabot-auto-merge.yml`): Weekly grouped minor/patch updates for `npm` (including a coordinated `zod-ecosystem` group) and `github-actions`, plus Dependabot security alert PRs. Automatically verifies (`typecheck`, `test`, `build`), approves, and enables squash auto-merge once all checks pass (non-security major updates are never auto-merged).
 - **Default-Branch PR Sync** (`.github/workflows/dependabot-update-prs.yml`): Automatically comments `@dependabot rebase` on open Dependabot PRs targeting `main` whenever `main` is updated.
