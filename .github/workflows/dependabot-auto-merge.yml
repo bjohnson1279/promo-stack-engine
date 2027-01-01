@@ -1,5 +1,8 @@
 name: Dependabot Auto-Merge
 
+# pull_request_target runs this file as it is on main, with a token that can write
+# to the repo. Never check out or run the PR's code here: ci.yml tests it with a
+# read-only token, and this job only waits for that result.
 on:
   pull_request_target:
     branches:
@@ -11,94 +14,61 @@ on:
       - ready_for_review
 
 permissions:
+  actions: read
   contents: write
   pull-requests: write
 
 jobs:
   dependabot-auto-merge:
-    name: Verify & Auto-Merge Dependabot PRs
+    name: Auto-Merge Dependabot PRs After CI
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: github.actor == 'dependabot[bot]'
-    services:
-      dynamodb:
-        image: amazon/dynamodb-local:3.3.2
-        ports:
-          - 8000:8000
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
-        uses: dependabot/fetch-metadata@v3
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Determine auto-merge eligibility
-        id: eligibility
+      - name: Wait for CI to pass
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor'
         env:
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-          ALERT_STATE: ${{ steps.metadata.outputs.alert-state }}
-          GHSA_ID: ${{ steps.metadata.outputs.ghsa-id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_WORKFLOW: ci.yml
         run: |
-          if [ -n "$ALERT_STATE" ] || [ -n "$GHSA_ID" ]; then
-            echo "eligible=true" >> "$GITHUB_OUTPUT"
-            echo "reason=security-alert" >> "$GITHUB_OUTPUT"
-          elif [ "$UPDATE_TYPE" = "version-update:semver-patch" ] || [ "$UPDATE_TYPE" = "version-update:semver-minor" ]; then
-            echo "eligible=true" >> "$GITHUB_OUTPUT"
-            echo "reason=$UPDATE_TYPE" >> "$GITHUB_OUTPUT"
-          else
-            echo "eligible=false" >> "$GITHUB_OUTPUT"
-            echo "reason=non-security-major-update" >> "$GITHUB_OUTPUT"
+          # The branch rule requires only one of the CI jobs, so find the CI run for
+          # this exact commit, wait for it to finish, and require all of it to pass.
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id=$(gh run list --workflow "$CI_WORKFLOW" --event pull_request --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)
+            [ -n "$run_id" ] && break
+            sleep 10
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::No $CI_WORKFLOW run found for $HEAD_SHA. Refusing to merge."
+            exit 1
+          fi
+          # The job's timeout-minutes bounds this loop.
+          until result=$(gh run view "$run_id" --json status,conclusion --jq '"\(.status) \(.conclusion)"') && [ "${result%% *}" = "completed" ]; do
+            sleep 15
+          done
+          if [ "$result" != "completed success" ]; then
+            echo "::error::CI run $run_id ended as '$result'. Refusing to merge."
+            exit 1
           fi
 
-      - name: Checkout Dependabot PR commit
-        if: steps.eligibility.outputs.eligible == 'true'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-
-      - name: Setup Node.js 24
-        if: steps.eligibility.outputs.eligible == 'true'
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        if: steps.eligibility.outputs.eligible == 'true'
-        run: npm ci
-
-      - name: Typecheck
-        if: steps.eligibility.outputs.eligible == 'true'
-        run: npm run typecheck
-
-      - name: Run unit & integration tests
-        if: steps.eligibility.outputs.eligible == 'true'
-        run: npm test
-
-      - name: Build distribution bundle
-        if: steps.eligibility.outputs.eligible == 'true'
-        run: npm run build
-
-      - name: Verify the promo service
-        if: steps.eligibility.outputs.eligible == 'true'
-        run: |
-          npm run typecheck -w service
-          npm test -w service
-          npm run build -w service
-
-      - name: Verify the AWS setup
-        if: steps.eligibility.outputs.eligible == 'true'
-        run: |
-          npm run typecheck -w infra
-          npm test -w infra
-          npm run synth -w infra
-
-      - name: Approve and enable auto-merge (squash)
-        if: steps.eligibility.outputs.eligible == 'true'
+      - name: Merge
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor'
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REASON: ${{ steps.eligibility.outputs.reason }}
-        run: |
-          echo "Auto-merging Dependabot PR (reason: $REASON)"
-          gh pr review --approve "$PR_URL" || echo "Approval skipped (check repo workflow approval permissions)"
-          gh pr merge --auto --squash "$PR_URL"
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
