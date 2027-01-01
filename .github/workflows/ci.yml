@@ -15,6 +15,10 @@ jobs:
   verify:
     name: Typecheck, Test & Build (Node.js 24)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
