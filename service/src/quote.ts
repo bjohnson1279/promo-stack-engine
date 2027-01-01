@@ -135,6 +135,6 @@ export async function priceCart(
       return { result, unavailable };
     }
     unavailable.push(...dropped);
-    dropped.forEach(({ ruleId }) => byId.delete(ruleId));
+    for (const { ruleId } of dropped) byId.delete(ruleId);
   }
 }

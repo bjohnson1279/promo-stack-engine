@@ -7,5 +7,11 @@ export default defineConfig({
     hookTimeout: 30000,
     clearMocks: true,
     restoreMocks: true,
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.ts'],
+      exclude: ['src/**/*.test.ts', 'src/**/*.bench.ts'],
+      reporter: ['text'],
+    },
   },
 });

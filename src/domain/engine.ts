@@ -523,7 +523,9 @@ export function normalizeRules(rules: readonly PromoRule[]): PromoRule[] {
       }
       case 'TIERED_QUANTITY': {
         const field = `rules[${rule.id}].effect.tiers`;
-        rule.effect.tiers.forEach((tier, i) => validateQuantityTier(tier, `${field}[${i}]`));
+        rule.effect.tiers.forEach((tier, i) => {
+          validateQuantityTier(tier, `${field}[${i}]`);
+        });
         validateTierOrder(rule.effect.tiers.map((tier) => new Decimal(tier.minQuantity)), field);
         break;
       }

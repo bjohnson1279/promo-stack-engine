@@ -113,7 +113,7 @@ function toTakes(result: Quote, definitions: readonly RuleDefinition[]): Take[] 
 function matchesExpected(quote: Quote, { grandTotal, earnedGifts }: HoldRequest['expected']): boolean {
   const countBySku = (gifts: HoldRequest['expected']['earnedGifts']) => {
     const counts = new Map<string, number>();
-    gifts.forEach(({ sku, quantity }) => counts.set(sku, (counts.get(sku) ?? 0) + quantity));
+    for (const { sku, quantity } of gifts) counts.set(sku, (counts.get(sku) ?? 0) + quantity);
     return counts;
   };
   const earned = countBySku(quote.earnedGifts);
