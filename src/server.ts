@@ -1,4 +1,4 @@
-import { buildServer } from './api/server.js';
+import { buildApp } from './api/app.js';
 
 const DEFAULT_PORT = 3000;
 const DEFAULT_HOST = '0.0.0.0';
@@ -18,7 +18,7 @@ async function start(): Promise<void> {
   const port = parsePort(process.env['PORT']);
   const host = process.env['HOST']?.trim() || DEFAULT_HOST;
 
-  const app = await buildServer({
+  const app = await buildApp({
     logger: true,
   });
 

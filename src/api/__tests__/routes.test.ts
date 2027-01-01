@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import { buildApp } from '../app.js';
 import { buildServer } from '../server.js';
 import { PROBLEM_CONTENT_TYPE } from '../problem.js';
 
@@ -613,5 +614,23 @@ describe('Fastify REST API routes', () => {
     ])('refuses %s', async (_label, payload, status) => {
       expect((await check(payload)).statusCode).toBe(status);
     });
+  });
+
+  it('disables /docs when buildApp({ enableDocs: false }) is used', async () => {
+    const noDocsApp = await buildApp({ logger: false, enableDocs: false });
+    await noDocsApp.ready();
+    try {
+      const healthRes = await noDocsApp.inject({ method: 'GET', url: '/health' });
+      expect(healthRes.statusCode).toBe(200);
+
+      const docsRes = await noDocsApp.inject({ method: 'GET', url: '/docs' });
+      expect(docsRes.statusCode).toBe(404);
+      expect(docsRes.headers['content-type']).toContain(PROBLEM_CONTENT_TYPE);
+
+      const specRes = await noDocsApp.inject({ method: 'GET', url: '/docs/json' });
+      expect(specRes.statusCode).toBe(404);
+    } finally {
+      await noDocsApp.close();
+    }
   });
 });
