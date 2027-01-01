@@ -410,8 +410,11 @@ describe('transaction conflicts', () => {
     const flaky = new DynamoDBClient(connection);
     flaky.middlewareStack.add(
       (next) => async (args) => {
-        if ('TransactItems' in args.input && (calls += 1) <= failures) {
-          throw new TransactionCanceledException({ message: 'cancelled', $metadata: {}, CancellationReasons: [{ Code }] });
+        if ('TransactItems' in args.input) {
+          calls += 1;
+          if (calls <= failures) {
+            throw new TransactionCanceledException({ message: 'cancelled', $metadata: {}, CancellationReasons: [{ Code }] });
+          }
         }
         return next(args);
       },

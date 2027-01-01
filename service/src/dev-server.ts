@@ -34,7 +34,7 @@ setInterval(() => {
   checkouts.expireHolds().then(
     ({ expired, skipped, failures }) => {
       app.log.info({ expired, skipped, failed: failures.length }, 'Expired holds');
-      failures.forEach(({ error, ...hold }) => app.log.error({ err: error, ...hold }, 'Could not expire a hold'));
+      for (const { error, ...hold } of failures) app.log.error({ err: error, ...hold }, 'Could not expire a hold');
     },
     (error: unknown) => app.log.error({ err: error }, 'Could not expire holds'),
   );

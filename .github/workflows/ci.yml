@@ -11,35 +11,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  verify:
-    name: Typecheck, Test & Build (Node.js 24)
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [24]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Run unit & integration tests
-        run: npm test
-
-      - name: Build distribution bundle
-        run: npm run build
+  ci:
+    uses: bjohnson1279/ci-workflows/.github/workflows/node-ci.yml@v1
+    with:
+      docker: true
 
   service:
     name: Promo service
